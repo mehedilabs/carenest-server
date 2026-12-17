@@ -6,9 +6,15 @@ export type SuccessResponse<T = unknown> = {
   data?: T;
 };
 
+export type ValidationErrorDetail = {
+  field: string;
+  message: string;
+};
+
 export type ErrorResponse = {
   success: false;
   message: string;
+  errors?: ValidationErrorDetail[];
 };
 
 export const sendSuccess = <T = unknown>(
@@ -29,11 +35,12 @@ export const sendError = (
   res: Response,
   message: string,
   statusCode = 500,
+  errors?: ValidationErrorDetail[],
 ): Response => {
-  const payload: ErrorResponse = {
-    success: false,
-    message,
-  };
+  const payload: ErrorResponse =
+    errors === undefined
+      ? { success: false, message }
+      : { success: false, message, errors };
 
   return res.status(statusCode).json(payload);
 };
