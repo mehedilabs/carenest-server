@@ -1,5 +1,6 @@
 
 import { NextFunction, Request, Response } from "express";
+import { AppError } from "../utils/app-error.js";
 import { sendError } from "../utils/api-response.js";
 
 const errorHandler = (
@@ -8,6 +9,11 @@ const errorHandler = (
   res: Response,
   _next: NextFunction,
 ): void => {
+  if (error instanceof AppError) {
+    sendError(res, error.message, error.statusCode);
+    return;
+  }
+
   console.error(error);
 
   sendError(res, "Internal Server Error", 500);

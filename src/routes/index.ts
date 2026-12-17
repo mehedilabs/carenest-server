@@ -1,5 +1,6 @@
 
 import { Router } from "express";
+import adminRoutes from "./admin.routes.js";
 import { sendSuccess } from "../utils/api-response.js";
 
 const router = Router();
@@ -8,5 +9,7 @@ const router = Router();
 router.get("/health", (_req, res) => {
   sendSuccess(res, "CareNest API is healthy!");
 });
+
+router.use("/admin", adminRoutes);
 
 export default router;
