@@ -1,11 +1,9 @@
 
 import { Request, Response } from "express";
+import { sendError } from "../utils/api-response.js";
 
 const notFound = (req: Request, res: Response): void => {
-  res.status(404).json({
-    success: false,
-    message: `Route not found: ${req.originalUrl}`,
-  });
+  sendError(res, `Route not found: ${req.originalUrl}`, 404);
 };
 
 export default notFound;

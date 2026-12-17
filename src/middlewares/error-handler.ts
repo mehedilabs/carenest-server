@@ -1,5 +1,6 @@
 
 import { NextFunction, Request, Response } from "express";
+import { sendError } from "../utils/api-response.js";
 
 const errorHandler = (
   error: Error,
@@ -9,10 +10,7 @@ const errorHandler = (
 ): void => {
   console.error(error);
 
-  res.status(500).json({
-    success: false,
-    message: "Internal Server Error",
-  });
+  sendError(res, "Internal Server Error", 500);
 };
 
 export default errorHandler;

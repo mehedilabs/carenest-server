@@ -5,6 +5,7 @@ import cors from "cors";
 import apiRoutes from "./routes/index.js";
 import notFound from "./middlewares/not-found.js";
 import errorHandler from "./middlewares/error-handler.js";
+import { sendSuccess } from "./utils/api-response.js";
 
 const app = express();
 
@@ -20,10 +21,7 @@ app.use(express.json());
 
 // Welcome Route
 app.get("/", (_req, res) => {
-  res.status(200).json({
-    success: true,
-    message: "Welcome to CareNest API!",
-  });
+  sendSuccess(res, "Welcome to CareNest API!");
 });
 
 // API Routes
