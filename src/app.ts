@@ -1,4 +1,5 @@
 
+import { CLIENT_URL } from "./config/env.js";
 import express from "express";
 import cors from "cors";
 import apiRoutes from "./routes/index.js";
@@ -7,7 +8,14 @@ import errorHandler from "./middlewares/error-handler.js";
 
 const app = express();
 
-app.use(cors());
+app.use(
+  cors({
+    origin: CLIENT_URL,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
+    credentials: false,
+  }),
+);
 app.use(express.json());
 
 // Welcome Route
