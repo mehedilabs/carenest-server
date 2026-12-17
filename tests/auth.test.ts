@@ -14,7 +14,7 @@ import {
   requireVerifiedOperator,
 } from "../src/middlewares/auth.js";
 import { sendSuccess } from "../src/utils/api-response.js";
-import { verifyBetterAuthJwt } from "../src/utils/jwt.js";
+import { verifyBetterAuthJwt, type JwksResolver } from "../src/utils/jwt.js";
 
 const TEST_ISSUER = "http://localhost:3000";
 const TEST_AUDIENCE = "http://localhost:3000";
@@ -71,9 +71,7 @@ before(async () => {
   const localJwks = createLocalJWKSet({ keys: [publicJwk] });
   const requireAuth = createRequireAuth((token) =>
     verifyBetterAuthJwt(token, {
-      jwks: localJwks as unknown as Parameters<
-        typeof verifyBetterAuthJwt
-      >[1]["jwks"],
+      jwks: localJwks as unknown as JwksResolver,
       issuer: TEST_ISSUER,
       audience: TEST_AUDIENCE,
     }),
