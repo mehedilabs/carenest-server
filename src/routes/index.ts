@@ -1,6 +1,7 @@
 
 import { Router } from "express";
 import adminRoutes from "./admin.routes.js";
+import doctorRoutes from "./doctor.routes.js";
 import { sendSuccess } from "../utils/api-response.js";
 
 const router = Router();
@@ -11,5 +12,6 @@ router.get("/health", (_req, res) => {
 });
 
 router.use("/admin", adminRoutes);
+router.use("/doctors", doctorRoutes);
 
 export default router;
