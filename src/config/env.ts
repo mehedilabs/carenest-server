@@ -5,3 +5,16 @@ dotenv.config();
 const clientUrl = process.env.CLIENT_URL?.trim().replace(/\/+$/, "");
 
 export const CLIENT_URL = clientUrl || "http://localhost:3000";
+
+const betterAuthUrl = process.env.BETTER_AUTH_URL?.trim().replace(/\/+$/, "");
+export const BETTER_AUTH_URL = betterAuthUrl || CLIENT_URL;
+
+export const BETTER_AUTH_JWKS_URL =
+  process.env.BETTER_AUTH_JWKS_URL?.trim() ||
+  `${BETTER_AUTH_URL}/api/auth/jwks`;
+
+export const JWT_ISSUER =
+  process.env.JWT_ISSUER?.trim().replace(/\/+$/, "") || BETTER_AUTH_URL;
+
+export const JWT_AUDIENCE =
+  process.env.JWT_AUDIENCE?.trim().replace(/\/+$/, "") || BETTER_AUTH_URL;
