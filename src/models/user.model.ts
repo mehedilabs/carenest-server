@@ -29,6 +29,8 @@ const userSchema = new Schema<UserDocument>(
   },
 );
 
+userSchema.index({ role: 1, operatorVerified: 1 });
+
 export const UserModel =
   (mongoose.models.User as mongoose.Model<UserDocument> | undefined) ??
   mongoose.model<UserDocument>("User", userSchema, "user");

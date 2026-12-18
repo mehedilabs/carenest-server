@@ -9,6 +9,8 @@ import type { OperatorApplicationStatus } from "../src/models/operator-applicati
 import { createDoctorRoutes } from "../src/routes/doctor.routes.js";
 import {
   buildPublicDoctors,
+  type DoctorQueryOptions,
+  type PaginationMeta,
   type PublicDoctorDto,
 } from "../src/services/doctor.service.js";
 import type { UserRole } from "../src/types/auth.js";
@@ -17,7 +19,9 @@ let server: http.Server;
 let baseUrl: string;
 let currentScenario: "mixed" | "empty" = "mixed";
 
-const approvedDoctorId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a101");
+const approvedCardioDhakaId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a101");
+const approvedNeuroDhakaId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a107");
+const approvedCardioSylhetId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a108");
 const pendingDoctorId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a102");
 const rejectedDoctorId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a103");
 const unverifiedApprovedId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a104");
@@ -27,12 +31,29 @@ const wrongRoleAdminId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a106");
 function getMixedFixture() {
   const users = [
     {
-      _id: approvedDoctorId,
+      _id: approvedCardioDhakaId,
       name: "Dr. Nusrat Jahan",
       email: "nusrat.private@carenest.test",
       phone: "+8801711000101",
       passwordHash: "secret-hash",
       image: "https://example.com/nusrat.jpg",
+      role: "OPERATOR" as UserRole,
+      operatorVerified: true,
+    },
+    {
+      _id: approvedNeuroDhakaId,
+      name: "Dr. Tariq Mahmud",
+      email: "tariq.private@carenest.test",
+      phone: "+8801711000107",
+      image: null,
+      role: "OPERATOR" as UserRole,
+      operatorVerified: true,
+    },
+    {
+      _id: approvedCardioSylhetId,
+      name: "Dr. Farhana Kabir",
+      email: "farhana.private@carenest.test",
+      image: null,
       role: "OPERATOR" as UserRole,
       operatorVerified: true,
     },
@@ -80,7 +101,7 @@ function getMixedFixture() {
 
   const applications = [
     {
-      userId: approvedDoctorId,
+      userId: approvedCardioDhakaId,
       status: "APPROVED" as OperatorApplicationStatus,
       department: "Cardiology",
       specialtyTitle: "MBBS, FCPS — Senior Consultant Cardiologist",
@@ -93,11 +114,29 @@ function getMixedFixture() {
       rejectionReason: null,
     },
     {
+      userId: approvedNeuroDhakaId,
+      status: "APPROVED" as OperatorApplicationStatus,
+      department: "Neurology",
+      specialtyTitle: "MBBS, MD — Interventional Neurologist",
+      clinicAffiliation: "Dhaka Neuro Care",
+      city: "Dhaka",
+      consultationFee: 1500,
+    },
+    {
+      userId: approvedCardioSylhetId,
+      status: "APPROVED" as OperatorApplicationStatus,
+      department: "Cardiology",
+      specialtyTitle: "MBBS, D-Card — Clinical Cardiologist",
+      clinicAffiliation: "Sylhet Heart Institute",
+      city: "Sylhet",
+      consultationFee: 1000,
+    },
+    {
       userId: pendingDoctorId,
       status: "PENDING" as OperatorApplicationStatus,
-      department: "Neurology",
-      specialtyTitle: "Consultant Neurologist",
-      clinicAffiliation: "Dhaka Neuro Clinic",
+      department: "Cardiology",
+      specialtyTitle: "Consultant Cardiologist",
+      clinicAffiliation: "Dhaka Pending Clinic",
       city: "Dhaka",
       consultationFee: 1500,
     },
@@ -148,13 +187,13 @@ before(async () => {
   app.use(
     "/api/v1/doctors",
     createDoctorRoutes({
-      async listApprovedDoctors() {
+      async listApprovedDoctors(query?: DoctorQueryOptions) {
         if (currentScenario === "empty") {
-          return buildPublicDoctors([], []);
+          return buildPublicDoctors([], [], query);
         }
 
         const { applications, users } = getMixedFixture();
-        return buildPublicDoctors(applications, users);
+        return buildPublicDoctors(applications, users, query);
       },
     }),
   );
@@ -179,33 +218,144 @@ after(async () => {
   });
 });
 
+interface DoctorsApiResponse {
+  success: boolean;
+  message: string;
+  data: {
+    doctors: PublicDoctorDto[];
+    pagination: PaginationMeta;
+  };
+}
+
 describe("Public GET /api/v1/doctors endpoint", () => {
-  it("returns only approved verified OPERATOR doctors and excludes pending, rejected, unverified, and wrong-role users", async () => {
+  it("returns only approved verified OPERATOR doctors with pagination metadata", async () => {
     currentScenario = "mixed";
     const res = await fetch(`${baseUrl}/api/v1/doctors`);
     assert.equal(res.status, 200);
 
-    const body = (await res.json()) as {
-      success: boolean;
-      message: string;
-      data: { doctors: PublicDoctorDto[] };
-    };
+    const body = (await res.json()) as DoctorsApiResponse;
     assert.equal(body.success, true);
-    assert.equal(body.data.doctors.length, 1);
+    assert.equal(body.data.doctors.length, 3);
+    assert.deepEqual(body.data.pagination, {
+      page: 1,
+      limit: 12,
+      total: 3,
+      totalPages: 1,
+    });
 
-    const doctor = body.data.doctors[0]!;
-    assert.equal(doctor.id, approvedDoctorId.toString());
-    assert.equal(doctor.name, "Dr. Nusrat Jahan");
-    assert.equal(doctor.image, "https://example.com/nusrat.jpg");
-    assert.equal(doctor.department, "Cardiology");
-    assert.equal(
-      doctor.specialtyTitle,
-      "MBBS, FCPS — Senior Consultant Cardiologist",
+    const ids = new Set(body.data.doctors.map((d) => d.id));
+    assert.equal(ids.has(approvedCardioDhakaId.toString()), true);
+    assert.equal(ids.has(approvedNeuroDhakaId.toString()), true);
+    assert.equal(ids.has(approvedCardioSylhetId.toString()), true);
+    assert.equal(ids.has(pendingDoctorId.toString()), false);
+    assert.equal(ids.has(rejectedDoctorId.toString()), false);
+    assert.equal(ids.has(unverifiedApprovedId.toString()), false);
+    assert.equal(ids.has(wrongRoleUserId.toString()), false);
+    assert.equal(ids.has(wrongRoleAdminId.toString()), false);
+  });
+
+  it("supports searching by doctor name and specialty title", async () => {
+    currentScenario = "mixed";
+
+    const nameRes = await fetch(`${baseUrl}/api/v1/doctors?search=nusrat`);
+    assert.equal(nameRes.status, 200);
+    const nameBody = (await nameRes.json()) as DoctorsApiResponse;
+    assert.equal(nameBody.data.doctors.length, 1);
+    assert.equal(nameBody.data.doctors[0]?.name, "Dr. Nusrat Jahan");
+
+    const specialtyRes = await fetch(
+      `${baseUrl}/api/v1/doctors?search=Interventional`,
     );
-    assert.equal(doctor.clinicAffiliation, "CareNest Heart Center");
-    assert.equal(doctor.city, "Dhaka");
-    assert.equal(doctor.consultationFee, 1200);
-    assert.equal(doctor.verified, true);
+    assert.equal(specialtyRes.status, 200);
+    const specialtyBody = (await specialtyRes.json()) as DoctorsApiResponse;
+    assert.equal(specialtyBody.data.doctors.length, 1);
+    assert.equal(specialtyBody.data.doctors[0]?.name, "Dr. Tariq Mahmud");
+  });
+
+  it("supports department and city filters individually and combined with search", async () => {
+    currentScenario = "mixed";
+
+    const deptRes = await fetch(
+      `${baseUrl}/api/v1/doctors?department=Cardiology`,
+    );
+    assert.equal(deptRes.status, 200);
+    const deptBody = (await deptRes.json()) as DoctorsApiResponse;
+    assert.equal(deptBody.data.doctors.length, 2);
+
+    const cityRes = await fetch(`${baseUrl}/api/v1/doctors?city=Dhaka`);
+    assert.equal(cityRes.status, 200);
+    const cityBody = (await cityRes.json()) as DoctorsApiResponse;
+    assert.equal(cityBody.data.doctors.length, 2);
+
+    const combinedRes = await fetch(
+      `${baseUrl}/api/v1/doctors?department=cardiology&city=sylhet&search=farhana`,
+    );
+    assert.equal(combinedRes.status, 200);
+    const combinedBody = (await combinedRes.json()) as DoctorsApiResponse;
+    assert.equal(combinedBody.data.doctors.length, 1);
+    assert.equal(combinedBody.data.doctors[0]?.name, "Dr. Farhana Kabir");
+    assert.equal(combinedBody.data.pagination.total, 1);
+  });
+
+  it("paginates results and handles page boundaries", async () => {
+    currentScenario = "mixed";
+
+    const page1Res = await fetch(`${baseUrl}/api/v1/doctors?page=1&limit=2`);
+    assert.equal(page1Res.status, 200);
+    const page1Body = (await page1Res.json()) as DoctorsApiResponse;
+    assert.equal(page1Body.data.doctors.length, 2);
+    assert.deepEqual(page1Body.data.pagination, {
+      page: 1,
+      limit: 2,
+      total: 3,
+      totalPages: 2,
+    });
+
+    const page2Res = await fetch(`${baseUrl}/api/v1/doctors?page=2&limit=2`);
+    assert.equal(page2Res.status, 200);
+    const page2Body = (await page2Res.json()) as DoctorsApiResponse;
+    assert.equal(page2Body.data.doctors.length, 1);
+    assert.deepEqual(page2Body.data.pagination, {
+      page: 2,
+      limit: 2,
+      total: 3,
+      totalPages: 2,
+    });
+
+    const page3Res = await fetch(`${baseUrl}/api/v1/doctors?page=3&limit=2`);
+    assert.equal(page3Res.status, 200);
+    const page3Body = (await page3Res.json()) as DoctorsApiResponse;
+    assert.equal(page3Body.data.doctors.length, 0);
+    assert.deepEqual(page3Body.data.pagination, {
+      page: 3,
+      limit: 2,
+      total: 3,
+      totalPages: 2,
+    });
+  });
+
+  it("rejects invalid query parameters with 400", async () => {
+    currentScenario = "mixed";
+
+    const invalidUrls = [
+      `${baseUrl}/api/v1/doctors?page=0`,
+      `${baseUrl}/api/v1/doctors?page=-1`,
+      `${baseUrl}/api/v1/doctors?page=abc`,
+      `${baseUrl}/api/v1/doctors?limit=0`,
+      `${baseUrl}/api/v1/doctors?limit=51`,
+      `${baseUrl}/api/v1/doctors?search=${"a".repeat(101)}`,
+    ];
+
+    for (const url of invalidUrls) {
+      const res = await fetch(url);
+      assert.equal(res.status, 400, `Expected 400 for ${url}`);
+      const body = (await res.json()) as {
+        success: boolean;
+        errors?: unknown[];
+      };
+      assert.equal(body.success, false);
+      assert.ok(Array.isArray(body.errors) && body.errors.length > 0);
+    }
   });
 
   it("never exposes private or internal fields in the response", async () => {
@@ -242,11 +392,14 @@ describe("Public GET /api/v1/doctors endpoint", () => {
     const res = await fetch(`${baseUrl}/api/v1/doctors`);
     assert.equal(res.status, 200);
 
-    const body = (await res.json()) as {
-      success: boolean;
-      data: { doctors: PublicDoctorDto[] };
-    };
+    const body = (await res.json()) as DoctorsApiResponse;
     assert.equal(body.success, true);
     assert.deepEqual(body.data.doctors, []);
+    assert.deepEqual(body.data.pagination, {
+      page: 1,
+      limit: 12,
+      total: 0,
+      totalPages: 0,
+    });
   });
 });

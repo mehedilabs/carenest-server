@@ -58,6 +58,13 @@ const operatorApplicationSchema = new Schema<OperatorApplicationDocument>(
   },
 );
 
+operatorApplicationSchema.index({
+  status: 1,
+  department: 1,
+  city: 1,
+  updatedAt: -1,
+});
+
 export const OperatorApplicationModel =
   (mongoose.models.OperatorApplication as
     | mongoose.Model<OperatorApplicationDocument>

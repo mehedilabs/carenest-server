@@ -1,20 +1,107 @@
 import type { NextFunction, Request, Response } from "express";
-import type { DoctorService } from "../services/doctor.service.js";
-import { sendSuccess } from "../utils/api-response.js";
+import { z } from "zod";
+import {
+  DEFAULT_DOCTOR_LIMIT,
+  DEFAULT_DOCTOR_PAGE,
+  MAX_DOCTOR_LIMIT,
+  type DoctorQueryOptions,
+  type DoctorService,
+} from "../services/doctor.service.js";
+import { sendError, sendSuccess } from "../utils/api-response.js";
+
+const optionalTrimmedString = (maxLength: number, label: string) =>
+  z.preprocess(
+    (value) => {
+      if (typeof value !== "string") {
+        return value;
+      }
+      const trimmed = value.trim();
+      return trimmed.length === 0 ? undefined : trimmed;
+    },
+    z
+      .string()
+      .max(maxLength, `${label} must be ${maxLength} characters or fewer`)
+      .optional(),
+  );
+
+const positiveIntQuery = (
+  defaultValue: number,
+  maxValue: number | null,
+  label: string,
+) =>
+  z.preprocess(
+    (value) => {
+      if (value === undefined || value === "") {
+        return defaultValue;
+      }
+      if (typeof value === "string") {
+        if (!/^\d+$/.test(value.trim())) {
+          return Number.NaN;
+        }
+        return Number(value.trim());
+      }
+      return value;
+    },
+    maxValue === null
+      ? z
+          .number()
+          .int(`${label} must be a positive integer`)
+          .min(1, `${label} must be at least 1`)
+      : z
+          .number()
+          .int(`${label} must be a positive integer`)
+          .min(1, `${label} must be at least 1`)
+          .max(maxValue, `${label} must be at most ${maxValue}`),
+  );
+
+export const listDoctorsQuerySchema = z.object({
+  search: optionalTrimmedString(100, "Search query"),
+  department: optionalTrimmedString(100, "Department"),
+  city: optionalTrimmedString(100, "City"),
+  page: positiveIntQuery(DEFAULT_DOCTOR_PAGE, null, "Page"),
+  limit: positiveIntQuery(DEFAULT_DOCTOR_LIMIT, MAX_DOCTOR_LIMIT, "Limit"),
+});
 
 export function createDoctorController(service: DoctorService) {
   return {
     listApprovedDoctors: async (
-      _req: Request,
+      req: Request,
       res: Response,
       next: NextFunction,
     ): Promise<void> => {
       try {
-        const doctors = await service.listApprovedDoctors();
+        const parsedQuery = listDoctorsQuerySchema.safeParse(req.query);
 
-        sendSuccess(res, "Approved doctors retrieved successfully", {
-          doctors,
-        });
+        if (!parsedQuery.success) {
+          sendError(
+            res,
+            "Invalid query parameters",
+            400,
+            parsedQuery.error.issues.map((issue) => ({
+              field: issue.path.join(".") || "query",
+              message: issue.message,
+            })),
+          );
+          return;
+        }
+
+        const queryOptions: DoctorQueryOptions = {
+          page: parsedQuery.data.page,
+          limit: parsedQuery.data.limit,
+          ...(parsedQuery.data.search !== undefined
+            ? { search: parsedQuery.data.search }
+            : {}),
+          ...(parsedQuery.data.department !== undefined
+            ? { department: parsedQuery.data.department }
+            : {}),
+          ...(parsedQuery.data.city !== undefined
+            ? { city: parsedQuery.data.city }
+            : {}),
+        };
+
+        const result = await service.listApprovedDoctors(queryOptions);
+
+        sendSuccess(res, "Approved doctors retrieved successfully", result);
       } catch (error) {
         next(error);
       }
