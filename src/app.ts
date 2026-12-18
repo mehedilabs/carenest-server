@@ -22,7 +22,19 @@ app.use(
 // Mount Stripe webhook before express.json() so raw request body is preserved for signature verification
 app.use("/api/v1/webhooks", webhookRoutes);
 
-app.use(express.json());
+// Skip JSON parsing on multipart upload routes so Multer handles multipart/form-data streams
+const jsonParser = express.json();
+app.use((req, res, next) => {
+  const contentType = req.headers["content-type"] ?? "";
+  if (
+    req.path === "/api/v1/appointments/medical-reports" ||
+    contentType.toLowerCase().startsWith("multipart/form-data")
+  ) {
+    next();
+    return;
+  }
+  jsonParser(req, res, next);
+});
 
 // Welcome Route
 app.get("/", (_req, res) => {

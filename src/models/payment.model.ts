@@ -93,6 +93,7 @@ paymentSchema.index({ appointmentId: 1, status: 1 });
 paymentSchema.index(
   { appointmentId: 1 },
   {
+    name: "unique_paid_payment_per_appointment",
     unique: true,
     partialFilterExpression: { status: "PAID" },
   },
@@ -100,6 +101,7 @@ paymentSchema.index(
 paymentSchema.index(
   { appointmentId: 1 },
   {
+    name: "unique_pending_payment_per_appointment",
     unique: true,
     partialFilterExpression: { status: "PENDING" },
   },

@@ -2,13 +2,24 @@ import mongoose, { Types } from "mongoose";
 import {
   AppointmentModel,
   type AppointmentDocument,
+  type AppointmentMedicalDetails,
   type AppointmentStatus,
 } from "../models/appointment.model.js";
 import { OperatorApplicationModel } from "../models/operator-application.model.js";
 import { PaymentModel } from "../models/payment.model.js";
 import { SlotModel, type SlotDocument, type SlotMode } from "../models/slot.model.js";
 import { UserModel } from "../models/user.model.js";
+import type { UserRole } from "../types/auth.js";
 import { AppError } from "../utils/app-error.js";
+import {
+  detectMedicalReportMimeType,
+  isAcceptedMedicalReportMimeType,
+  MEDICAL_REPORT_MAX_BYTES,
+  MEDICAL_REPORT_SIGNED_URL_TTL_SECONDS,
+  supabaseMedicalReportStorage,
+  type MedicalReportMimeType,
+  type MedicalReportStorage,
+} from "../utils/supabase-storage.js";
 import { stripeGateway, type StripeGateway } from "../utils/stripe.js";
 import { getCurrentDhakaDateTime } from "./doctor.service.js";
 import { paymentService } from "./payment.service.js";
@@ -21,6 +32,47 @@ export interface AppointmentDoctorEnrichment {
   doctorSpecialty?: string | null;
   doctorDepartment?: string | null;
   slotAvailable?: boolean;
+}
+
+export interface MedicalReportFileDto {
+  fileId: string;
+  storagePath: string;
+  originalName: string;
+  mimeType: MedicalReportMimeType;
+  sizeBytes: number;
+  uploadedAt: string;
+}
+
+export interface MedicalReportsDto {
+  notes: string | null;
+  reportUrl: string | null;
+  files: MedicalReportFileDto[];
+}
+
+export interface MedicalDetailsDto {
+  patientPhone: string | null;
+  reasonForVisit: string;
+  symptomsDescription: string;
+  symptomDuration: string | null;
+  medicalHistory: string | null;
+  currentMedications: string | null;
+  allergies: string | null;
+  medicalReports: MedicalReportsDto | null;
+}
+
+export interface CreateMedicalDetailsInput {
+  patientPhone?: string | null;
+  reasonForVisit: string;
+  symptomsDescription: string;
+  symptomDuration?: string | null;
+  medicalHistory?: string | null;
+  currentMedications?: string | null;
+  allergies?: string | null;
+  medicalReports?: {
+    notes?: string | null;
+    reportUrl?: string | null;
+    files?: MedicalReportFileDto[];
+  } | null;
 }
 
 export interface AppointmentDto {
@@ -43,12 +95,17 @@ export interface AppointmentDto {
   expiresAt: string | null;
   cancelledAt: string | null;
   dismissedAt: string | null;
+  medicalDetails: MedicalDetailsDto | null;
   createdAt: string;
   updatedAt: string;
 }
 
 export interface AppointmentService {
-  bookAppointment(patientId: string, slotId: string): Promise<AppointmentDto>;
+  bookAppointment(
+    patientId: string,
+    slotId: string,
+    medicalDetails: CreateMedicalDetailsInput,
+  ): Promise<AppointmentDto>;
   listMyAppointments(patientId: string): Promise<AppointmentDto[]>;
   cancelAppointment(
     patientId: string,
@@ -58,6 +115,20 @@ export interface AppointmentService {
     patientId: string,
     appointmentId: string,
   ): Promise<AppointmentDto>;
+  uploadMedicalReportFile(
+    patientId: string,
+    file: { buffer: Buffer; originalName: string; mimeType: string },
+  ): Promise<MedicalReportFileDto>;
+  getMedicalReportSignedUrl(
+    requesterId: string,
+    requesterRole: UserRole,
+    appointmentId: string,
+    fileId: string,
+  ): Promise<{
+    signedUrl: string;
+    expiresInSeconds: number;
+    file: MedicalReportFileDto;
+  }>;
 }
 
 function parseObjectId(id: string, label: string): Types.ObjectId {
@@ -105,6 +176,38 @@ export function mapAppointmentDto(
       : null,
     dismissedAt: appointment.dismissedAt
       ? appointment.dismissedAt.toISOString()
+      : null,
+    medicalDetails: appointment.medicalDetails
+      ? {
+          patientPhone: appointment.medicalDetails.patientPhone ?? null,
+          reasonForVisit: appointment.medicalDetails.reasonForVisit,
+          symptomsDescription: appointment.medicalDetails.symptomsDescription,
+          symptomDuration: appointment.medicalDetails.symptomDuration ?? null,
+          medicalHistory: appointment.medicalDetails.medicalHistory ?? null,
+          currentMedications:
+            appointment.medicalDetails.currentMedications ?? null,
+          allergies: appointment.medicalDetails.allergies ?? null,
+          medicalReports: appointment.medicalDetails.medicalReports
+            ? {
+                notes: appointment.medicalDetails.medicalReports.notes ?? null,
+                reportUrl:
+                  appointment.medicalDetails.medicalReports.reportUrl ?? null,
+                files: (appointment.medicalDetails.medicalReports.files ?? []).map(
+                  (file) => ({
+                    fileId: file.fileId,
+                    storagePath: file.storagePath,
+                    originalName: file.originalName,
+                    mimeType: file.mimeType,
+                    sizeBytes: file.sizeBytes,
+                    uploadedAt:
+                      file.uploadedAt instanceof Date
+                        ? file.uploadedAt.toISOString()
+                        : new Date(file.uploadedAt).toISOString(),
+                  }),
+                ),
+              }
+            : null,
+        }
       : null,
     createdAt: appointment.createdAt.toISOString(),
     updatedAt: appointment.updatedAt.toISOString(),
@@ -415,16 +518,90 @@ export async function expireStaleHolds(
   return expiredCount;
 }
 
-export const appointmentService: AppointmentService = {
-  async bookAppointment(
-    patientId: string,
-    slotId: string,
-  ): Promise<AppointmentDto> {
-    const patientObjectId = parseObjectId(patientId, "patient ID");
-    const slotObjectId = parseObjectId(slotId, "slot ID");
+export function createAppointmentService(
+  storage: MedicalReportStorage = supabaseMedicalReportStorage,
+): AppointmentService {
+  return {
+    async bookAppointment(
+      patientId: string,
+      slotId: string,
+      medicalDetailsInput: CreateMedicalDetailsInput,
+    ): Promise<AppointmentDto> {
+      const patientObjectId = parseObjectId(patientId, "patient ID");
+      const slotObjectId = parseObjectId(slotId, "slot ID");
 
-    // Reconcile any stale Stripe Checkout hold outside the MongoDB transaction
-    await reconcileExpiredHoldsWithStripe({ slotId: slotObjectId }, new Date());
+      const requestedFiles =
+        medicalDetailsInput.medicalReports?.files ?? [];
+      if (requestedFiles.length > 1) {
+        throw new AppError(
+          "Maximum 1 medical report file is allowed per appointment",
+          400,
+          "TOO_MANY_MEDICAL_REPORT_FILES",
+        );
+      }
+
+      const expectedPrefix = `patients/${patientObjectId.toString()}/`;
+      const verifiedFiles: NonNullable<
+        NonNullable<AppointmentMedicalDetails["medicalReports"]>["files"]
+      > = [];
+      for (const file of requestedFiles) {
+        if (
+          !file.fileId.trim() ||
+          !file.storagePath.startsWith(expectedPrefix) ||
+          !isAcceptedMedicalReportMimeType(file.mimeType)
+        ) {
+          throw new AppError(
+            "Invalid or unauthorized medical report file",
+            400,
+            "INVALID_MEDICAL_REPORT_FILE",
+          );
+        }
+        if (file.sizeBytes <= 0 || file.sizeBytes > MEDICAL_REPORT_MAX_BYTES) {
+          throw new AppError(
+            "Medical report file exceeds the 5 MB limit",
+            400,
+            "MEDICAL_REPORT_TOO_LARGE",
+          );
+        }
+        verifiedFiles.push({
+          fileId: file.fileId.trim(),
+          storagePath: file.storagePath.trim(),
+          originalName: file.originalName.trim(),
+          mimeType: file.mimeType,
+          sizeBytes: file.sizeBytes,
+          uploadedAt: new Date(file.uploadedAt || Date.now()),
+        });
+      }
+
+      const notes = medicalDetailsInput.medicalReports?.notes?.trim() || null;
+      const reportUrl =
+        medicalDetailsInput.medicalReports?.reportUrl?.trim() || null;
+      const hasReports =
+        Boolean(notes) || Boolean(reportUrl) || verifiedFiles.length > 0;
+
+      const normalizedMedicalDetails: AppointmentMedicalDetails = {
+        patientPhone: medicalDetailsInput.patientPhone?.trim() || null,
+        reasonForVisit: medicalDetailsInput.reasonForVisit.trim(),
+        symptomsDescription: medicalDetailsInput.symptomsDescription.trim(),
+        symptomDuration: medicalDetailsInput.symptomDuration?.trim() || null,
+        medicalHistory: medicalDetailsInput.medicalHistory?.trim() || null,
+        currentMedications:
+          medicalDetailsInput.currentMedications?.trim() || null,
+        allergies: medicalDetailsInput.allergies?.trim() || null,
+        medicalReports: hasReports
+          ? {
+              notes,
+              reportUrl,
+              files: verifiedFiles,
+            }
+          : null,
+      };
+
+      // Reconcile any stale Stripe Checkout hold outside the MongoDB transaction
+      await reconcileExpiredHoldsWithStripe(
+        { slotId: slotObjectId },
+        new Date(),
+      );
 
     const session = await mongoose.startSession();
     try {
@@ -534,6 +711,7 @@ export const appointmentService: AppointmentService = {
               status: "PENDING_PAYMENT",
               expiresAt,
               cancelledAt: null,
+              medicalDetails: normalizedMedicalDetails,
             },
           ],
           { session },
@@ -867,4 +1045,141 @@ export const appointmentService: AppointmentService = {
 
     return mapAppointmentDto(updated);
   },
-};
+
+  async uploadMedicalReportFile(
+    patientId: string,
+    file: { buffer: Buffer; originalName: string; mimeType: string },
+  ): Promise<MedicalReportFileDto> {
+    const patientObjectId = parseObjectId(patientId, "patient ID");
+
+    const patient = await UserModel.findOne(
+      { _id: patientObjectId, role: "USER" },
+      { _id: 1 },
+    ).lean<{ _id: Types.ObjectId } | null>();
+
+    if (!patient) {
+      throw new AppError(
+        "Forbidden: only registered patient accounts can upload medical reports",
+        403,
+        "FORBIDDEN_ROLE",
+      );
+    }
+
+    if (!file.buffer || file.buffer.length === 0) {
+      throw new AppError("Uploaded file is empty", 400);
+    }
+
+    if (file.buffer.length > MEDICAL_REPORT_MAX_BYTES) {
+      throw new AppError(
+        "Medical report file must not exceed 5 MB",
+        400,
+        "MEDICAL_REPORT_TOO_LARGE",
+      );
+    }
+
+    const detectedMime = detectMedicalReportMimeType(file.buffer);
+    if (!detectedMime) {
+      throw new AppError(
+        "Only JPG, PNG, WebP images and PDF files are allowed",
+        400,
+        "INVALID_MEDICAL_REPORT_TYPE",
+      );
+    }
+
+    const stored = await storage.uploadFile({
+      buffer: file.buffer,
+      originalName: file.originalName,
+      mimeType: detectedMime,
+      uploadedBy: patientObjectId.toString(),
+    });
+
+    return {
+      fileId: stored.fileId,
+      storagePath: stored.storagePath,
+      originalName: stored.originalName,
+      mimeType: stored.mimeType,
+      sizeBytes: stored.sizeBytes,
+      uploadedAt: stored.uploadedAt,
+    };
+  },
+
+  async getMedicalReportSignedUrl(
+    requesterId: string,
+    requesterRole: UserRole,
+    appointmentId: string,
+    fileId: string,
+  ): Promise<{
+    signedUrl: string;
+    expiresInSeconds: number;
+    file: MedicalReportFileDto;
+  }> {
+    const requesterObjectId = parseObjectId(requesterId, "user ID");
+    const appointmentObjectId = parseObjectId(appointmentId, "appointment ID");
+
+    if (requesterRole !== "USER" && requesterRole !== "OPERATOR") {
+      throw new AppError(
+        "Forbidden: you do not have access to appointment medical reports",
+        403,
+        "FORBIDDEN_ROLE",
+      );
+    }
+
+    const appointment = await AppointmentModel.findById(
+      appointmentObjectId,
+    ).lean<AppointmentDocument | null>();
+
+    if (!appointment) {
+      throw new AppError("Appointment not found", 404, "APPOINTMENT_NOT_FOUND");
+    }
+
+    const isAppointmentPatient =
+      requesterRole === "USER" &&
+      appointment.patientId.toString() === requesterObjectId.toString();
+    const isAssignedDoctor =
+      requesterRole === "OPERATOR" &&
+      appointment.doctorId.toString() === requesterObjectId.toString();
+
+    if (!isAppointmentPatient && !isAssignedDoctor) {
+      throw new AppError(
+        "Forbidden: only the appointment patient or assigned doctor can access this medical report",
+        403,
+        "FORBIDDEN_MEDICAL_REPORT_ACCESS",
+      );
+    }
+
+    const attachedFile = appointment.medicalDetails?.medicalReports?.files?.find(
+      (f) => f.fileId === fileId,
+    );
+    if (!attachedFile) {
+      throw new AppError(
+        "Medical report file not found for this appointment",
+        404,
+        "MEDICAL_REPORT_NOT_FOUND",
+      );
+    }
+
+    const signedUrl = await storage.createSignedUrl(
+      attachedFile.storagePath,
+      MEDICAL_REPORT_SIGNED_URL_TTL_SECONDS,
+    );
+
+    return {
+      signedUrl,
+      expiresInSeconds: MEDICAL_REPORT_SIGNED_URL_TTL_SECONDS,
+      file: {
+        fileId: attachedFile.fileId,
+        storagePath: attachedFile.storagePath,
+        originalName: attachedFile.originalName,
+        mimeType: attachedFile.mimeType,
+        sizeBytes: attachedFile.sizeBytes,
+        uploadedAt:
+          attachedFile.uploadedAt instanceof Date
+            ? attachedFile.uploadedAt.toISOString()
+            : new Date(attachedFile.uploadedAt).toISOString(),
+      },
+    };
+  },
+  };
+}
+
+export const appointmentService: AppointmentService = createAppointmentService();

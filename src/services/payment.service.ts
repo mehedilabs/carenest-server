@@ -694,6 +694,7 @@ export function createPaymentService(
                   status: "PENDING_PAYMENT",
                   expiresAt: freshExpiresAt,
                   cancelledAt: null,
+                  medicalDetails: appointment.medicalDetails ?? null,
                 },
               ],
               { session: rebookSession },

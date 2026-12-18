@@ -1,5 +1,32 @@
 import mongoose, { Schema, type Types } from "mongoose";
 import { SLOT_MODES, type SlotMode } from "./slot.model.js";
+import type { MedicalReportMimeType } from "../utils/supabase-storage.js";
+
+export interface AppointmentMedicalReportFile {
+  fileId: string;
+  storagePath: string;
+  originalName: string;
+  mimeType: MedicalReportMimeType;
+  sizeBytes: number;
+  uploadedAt: Date;
+}
+
+export interface AppointmentMedicalReports {
+  notes?: string | null;
+  reportUrl?: string | null;
+  files: AppointmentMedicalReportFile[];
+}
+
+export interface AppointmentMedicalDetails {
+  patientPhone?: string | null;
+  reasonForVisit: string;
+  symptomsDescription: string;
+  symptomDuration?: string | null;
+  medicalHistory?: string | null;
+  currentMedications?: string | null;
+  allergies?: string | null;
+  medicalReports?: AppointmentMedicalReports | null;
+}
 
 export const APPOINTMENT_STATUSES = [
   "PENDING_PAYMENT",
@@ -31,9 +58,49 @@ export interface AppointmentDocument {
   paymentId?: Types.ObjectId | null;
   stripeCheckoutSessionId?: string | null;
   paidAt?: Date | null;
+  medicalDetails?: AppointmentMedicalDetails | null;
   createdAt: Date;
   updatedAt: Date;
 }
+
+const medicalReportFileSchema = new Schema<AppointmentMedicalReportFile>(
+  {
+    fileId: { type: String, required: true },
+    storagePath: { type: String, required: true },
+    originalName: { type: String, required: true },
+    mimeType: {
+      type: String,
+      enum: ["image/jpeg", "image/png", "image/webp", "application/pdf"],
+      required: true,
+    },
+    sizeBytes: { type: Number, required: true },
+    uploadedAt: { type: Date, required: true },
+  },
+  { _id: false },
+);
+
+const medicalReportsSchema = new Schema<AppointmentMedicalReports>(
+  {
+    notes: { type: String, default: null },
+    reportUrl: { type: String, default: null },
+    files: { type: [medicalReportFileSchema], default: [] },
+  },
+  { _id: false },
+);
+
+const medicalDetailsSchema = new Schema<AppointmentMedicalDetails>(
+  {
+    patientPhone: { type: String, default: null },
+    reasonForVisit: { type: String, required: true },
+    symptomsDescription: { type: String, required: true },
+    symptomDuration: { type: String, default: null },
+    medicalHistory: { type: String, default: null },
+    currentMedications: { type: String, default: null },
+    allergies: { type: String, default: null },
+    medicalReports: { type: medicalReportsSchema, default: null },
+  },
+  { _id: false },
+);
 
 const appointmentSchema = new Schema<AppointmentDocument>(
   {
@@ -71,6 +138,7 @@ const appointmentSchema = new Schema<AppointmentDocument>(
     paymentId: { type: Schema.Types.ObjectId, ref: "Payment", default: null },
     stripeCheckoutSessionId: { type: String, default: null },
     paidAt: { type: Date, default: null },
+    medicalDetails: { type: medicalDetailsSchema, default: null },
   },
   {
     collection: "appointments",

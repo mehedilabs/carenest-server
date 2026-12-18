@@ -19,10 +19,25 @@ import {
   SLOT_HOLD_DURATION_MS,
   type AppointmentDto,
   type AppointmentService,
+  type CreateMedicalDetailsInput,
+  type MedicalReportFileDto,
 } from "../src/services/appointment.service.js";
 import { getCurrentDhakaDateTime } from "../src/services/doctor.service.js";
+import type { UserRole } from "../src/types/auth.js";
 import { AppError } from "../src/utils/app-error.js";
+import {
+  detectMedicalReportMimeType,
+  MEDICAL_REPORT_MAX_BYTES,
+  MEDICAL_REPORT_SIGNED_URL_TTL_SECONDS,
+  sanitizeReportFilename,
+  type StoredMedicalReportFile,
+} from "../src/utils/supabase-storage.js";
 import { verifyBetterAuthJwt, type JwksResolver } from "../src/utils/jwt.js";
+
+const DEFAULT_MEDICAL_DETAILS: CreateMedicalDetailsInput = {
+  reasonForVisit: "General consultation",
+  symptomsDescription: "Persistent cough and mild fever",
+};
 
 const TEST_ISSUER = "http://localhost:3000";
 const TEST_AUDIENCE = "http://localhost:3000";
@@ -175,6 +190,10 @@ function createInMemoryAppointmentService() {
   ]);
 
   const appointments: AppointmentDto[] = [];
+  const storedFiles = new Map<
+    string,
+    { metadata: StoredMedicalReportFile; buffer: Buffer }
+  >();
   const slotLocks = new Map<string, Promise<void>>();
 
   async function withSlotLock<T>(
@@ -223,10 +242,44 @@ function createInMemoryAppointmentService() {
   }
 
   const service: AppointmentService = {
-    async bookAppointment(patientId: string, slotId: string) {
+    async bookAppointment(
+      patientId: string,
+      slotId: string,
+      medicalDetailsInput: CreateMedicalDetailsInput,
+    ) {
       if (!Types.ObjectId.isValid(slotId)) {
         throw new AppError("Invalid slot ID", 400);
       }
+
+      const requestedFiles = medicalDetailsInput.medicalReports?.files ?? [];
+      if (requestedFiles.length > 1) {
+        throw new AppError(
+          "Maximum 1 medical report file is allowed per appointment",
+          400,
+          "TOO_MANY_MEDICAL_REPORT_FILES",
+        );
+      }
+      const expectedPrefix = `patients/${patientId}/`;
+      const attachedFiles = requestedFiles.map((file) => {
+        if (
+          !file.storagePath.startsWith(expectedPrefix) ||
+          !storedFiles.has(file.fileId)
+        ) {
+          throw new AppError(
+            "Invalid or unauthorized medical report file",
+            400,
+            "INVALID_MEDICAL_REPORT_FILE",
+          );
+        }
+        return {
+          fileId: file.fileId,
+          storagePath: file.storagePath,
+          originalName: file.originalName,
+          mimeType: file.mimeType,
+          sizeBytes: file.sizeBytes,
+          uploadedAt: file.uploadedAt,
+        };
+      });
 
       return withSlotLock(slotId, async () => {
         const now = new Date();
@@ -296,6 +349,29 @@ function createInMemoryAppointmentService() {
           expiresAt: expiresAt.toISOString(),
           cancelledAt: null,
           dismissedAt: null,
+          medicalDetails: {
+            patientPhone: medicalDetailsInput.patientPhone?.trim() || null,
+            reasonForVisit: medicalDetailsInput.reasonForVisit.trim(),
+            symptomsDescription: medicalDetailsInput.symptomsDescription.trim(),
+            symptomDuration: medicalDetailsInput.symptomDuration?.trim() || null,
+            medicalHistory: medicalDetailsInput.medicalHistory?.trim() || null,
+            currentMedications:
+              medicalDetailsInput.currentMedications?.trim() || null,
+            allergies: medicalDetailsInput.allergies?.trim() || null,
+            medicalReports:
+              medicalDetailsInput.medicalReports?.notes?.trim() ||
+              medicalDetailsInput.medicalReports?.reportUrl?.trim() ||
+              attachedFiles.length > 0
+                ? {
+                    notes:
+                      medicalDetailsInput.medicalReports?.notes?.trim() || null,
+                    reportUrl:
+                      medicalDetailsInput.medicalReports?.reportUrl?.trim() ||
+                      null,
+                    files: attachedFiles,
+                  }
+                : null,
+          },
           createdAt: now.toISOString(),
           updatedAt: now.toISOString(),
         };
@@ -429,6 +505,96 @@ function createInMemoryAppointmentService() {
       existing.dismissedAt = existing.dismissedAt ?? now.toISOString();
       return { ...existing };
     },
+
+    async uploadMedicalReportFile(
+      patientId: string,
+      file: { buffer: Buffer; originalName: string; mimeType: string },
+    ) {
+      if (!patients.has(patientId)) {
+        throw new AppError("Forbidden", 403, "FORBIDDEN_ROLE");
+      }
+      if (!file.buffer || file.buffer.length === 0) {
+        throw new AppError("Uploaded file is empty", 400);
+      }
+      if (file.buffer.length > MEDICAL_REPORT_MAX_BYTES) {
+        throw new AppError(
+          "Medical report file must not exceed 5 MB",
+          400,
+          "MEDICAL_REPORT_TOO_LARGE",
+        );
+      }
+      const detectedMime = detectMedicalReportMimeType(file.buffer);
+      if (!detectedMime) {
+        throw new AppError(
+          "Only JPG, PNG, WebP images and PDF files are allowed",
+          400,
+          "INVALID_MEDICAL_REPORT_TYPE",
+        );
+      }
+      const fileId = new Types.ObjectId().toString();
+      const safeName = sanitizeReportFilename(file.originalName);
+      const storagePath = `patients/${patientId}/${fileId}-${safeName}`;
+      const metadata: StoredMedicalReportFile = {
+        fileId,
+        storagePath,
+        originalName: safeName,
+        mimeType: detectedMime,
+        sizeBytes: file.buffer.length,
+        uploadedBy: patientId,
+        uploadedAt: new Date().toISOString(),
+      };
+      storedFiles.set(fileId, { metadata, buffer: file.buffer });
+      return {
+        fileId: metadata.fileId,
+        storagePath: metadata.storagePath,
+        originalName: metadata.originalName,
+        mimeType: metadata.mimeType,
+        sizeBytes: metadata.sizeBytes,
+        uploadedAt: metadata.uploadedAt,
+      };
+    },
+
+    async getMedicalReportSignedUrl(
+      requesterId: string,
+      requesterRole: UserRole,
+      appointmentId: string,
+      fileId: string,
+    ) {
+      if (!Types.ObjectId.isValid(appointmentId)) {
+        throw new AppError("Invalid appointment ID", 400);
+      }
+      const appointment = appointments.find((a) => a.id === appointmentId);
+      if (!appointment) {
+        throw new AppError("Appointment not found", 404, "APPOINTMENT_NOT_FOUND");
+      }
+      const isPatient =
+        requesterRole === "USER" && appointment.patientId === requesterId;
+      const isDoctor =
+        requesterRole === "OPERATOR" && appointment.doctorId === requesterId;
+      if (!isPatient && !isDoctor) {
+        throw new AppError(
+          "Forbidden: only the appointment patient or assigned doctor can access this medical report",
+          403,
+          "FORBIDDEN_MEDICAL_REPORT_ACCESS",
+        );
+      }
+      const attached = appointment.medicalDetails?.medicalReports?.files.find(
+        (f) => f.fileId === fileId,
+      );
+      const entry = attached ? storedFiles.get(fileId) : undefined;
+      if (!attached || !entry) {
+        throw new AppError(
+          "Medical report file not found for this appointment",
+          404,
+          "MEDICAL_REPORT_NOT_FOUND",
+        );
+      }
+      return {
+        signedUrl: `https://supabase.example.co/storage/v1/object/sign/medical-reports/${attached.storagePath}?token=short_lived`,
+        expiresInSeconds: MEDICAL_REPORT_SIGNED_URL_TTL_SECONDS,
+        file: attached,
+      };
+    },
   };
 
   return { service, slots, appointments };
@@ -472,7 +638,18 @@ before(async () => {
   store = createInMemoryAppointmentService();
 
   const app = express();
-  app.use(express.json());
+  const jsonParser = express.json();
+  app.use((req, res, next) => {
+    const contentType = req.headers["content-type"] ?? "";
+    if (
+      req.path === "/api/v1/appointments/medical-reports" ||
+      contentType.toLowerCase().startsWith("multipart/form-data")
+    ) {
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
   app.use(
     "/api/v1/appointments",
     createAppointmentRoutes({
@@ -535,7 +712,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenA}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: availableSlotId }),
+      body: JSON.stringify({
+        slotId: availableSlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(res.status, 201);
     const body = (await res.json()) as {
@@ -586,7 +766,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenB}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: availableSlotId }),
+      body: JSON.stringify({
+        slotId: availableSlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(activeHoldRes.status, 409);
     const activeHoldBody = (await activeHoldRes.json()) as {
@@ -601,7 +784,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenA}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: unapprovedDoctorSlotId }),
+      body: JSON.stringify({
+        slotId: unapprovedDoctorSlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(unapprovedRes.status, 409);
 
@@ -611,7 +797,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenA}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: pastSlotId }),
+      body: JSON.stringify({
+        slotId: pastSlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(pastRes.status, 409);
   });
@@ -627,7 +816,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenA}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: expirySlotId }),
+      body: JSON.stringify({
+        slotId: expirySlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(holdARes.status, 201);
     const holdABody = (await holdARes.json()) as {
@@ -660,7 +852,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenA}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: expirySlotId }),
+      body: JSON.stringify({
+        slotId: expirySlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(rebookARes.status, 201);
     const rebookABody = (await rebookARes.json()) as {
@@ -676,7 +871,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenA}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: rebookRaceSlotId }),
+      body: JSON.stringify({
+        slotId: rebookRaceSlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(raceHoldRes.status, 201);
     const raceHoldBody = (await raceHoldRes.json()) as {
@@ -694,7 +892,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenB}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: rebookRaceSlotId }),
+      body: JSON.stringify({
+        slotId: rebookRaceSlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(patientBBook.status, 201);
 
@@ -705,7 +906,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
         Authorization: `Bearer ${tokenA}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ slotId: rebookRaceSlotId }),
+      body: JSON.stringify({
+        slotId: rebookRaceSlotId,
+        medicalDetails: DEFAULT_MEDICAL_DETAILS,
+      }),
     });
     assert.equal(patientARetry.status, 409);
     const retryBody = (await patientARetry.json()) as { code?: string };
@@ -723,7 +927,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
           Authorization: `Bearer ${tokenA}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ slotId: concurrentSlotId }),
+        body: JSON.stringify({
+          slotId: concurrentSlotId,
+          medicalDetails: DEFAULT_MEDICAL_DETAILS,
+        }),
       }),
       fetch(`${baseUrl}/api/v1/appointments`, {
         method: "POST",
@@ -731,7 +938,10 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
           Authorization: `Bearer ${tokenB}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ slotId: concurrentSlotId }),
+        body: JSON.stringify({
+          slotId: concurrentSlotId,
+          medicalDetails: DEFAULT_MEDICAL_DETAILS,
+        }),
       }),
     ]);
 
@@ -834,6 +1044,7 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
       expiresAt: new Date(Date.now() - 60_000).toISOString(),
       cancelledAt: null,
       dismissedAt: null,
+      medicalDetails: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
@@ -869,6 +1080,7 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
       expiresAt: null,
       cancelledAt: null,
       dismissedAt: null,
+      medicalDetails: null,
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     });
@@ -935,5 +1147,215 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
       (a) => a.id === patientBExpiredId,
     );
     assert.equal(bExpired?.slotAvailable, true);
+  });
+
+  it("validates medicalDetails, enforces 1-file/5MB/type rules, isolates per appointment, and restricts report download to patient & assigned doctor", async () => {
+    const tokenA = await signToken("USER", patientAId);
+    const tokenB = await signToken("USER", patientBId);
+    const assignedDoctorToken = await signToken("OPERATOR", doctorId);
+    const otherDoctorToken = await signToken(
+      "OPERATOR",
+      new Types.ObjectId().toString(),
+    );
+    const adminToken = await signToken("ADMIN", new Types.ObjectId().toString());
+
+    // 1. Missing required reasonForVisit / symptomsDescription -> 400
+    const missingMedicalRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        slotId: availableSlotId,
+        medicalDetails: {
+          reasonForVisit: "",
+          symptomsDescription: "",
+        },
+      }),
+    });
+    assert.equal(missingMedicalRes.status, 400);
+
+    // 2. Upload invalid file type (plain text pretending to be PDF) -> 400
+    const badForm = new FormData();
+    badForm.append(
+      "file",
+      new Blob(["not a real pdf"], { type: "application/pdf" }),
+      "fake.pdf",
+    );
+    const badUploadRes = await fetch(
+      `${baseUrl}/api/v1/appointments/medical-reports`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenA}` },
+        body: badForm,
+      },
+    );
+    assert.equal(badUploadRes.status, 400);
+
+    // 3. Upload > 5 MB file -> 400
+    const bigPdfHeader = Buffer.from("%PDF-1.4\n");
+    const bigBuffer = Buffer.concat([
+      bigPdfHeader,
+      Buffer.alloc(MEDICAL_REPORT_MAX_BYTES + 1024, 0x20),
+    ]);
+    const bigForm = new FormData();
+    bigForm.append(
+      "file",
+      new Blob([bigBuffer], { type: "application/pdf" }),
+      "oversized.pdf",
+    );
+    const bigUploadRes = await fetch(
+      `${baseUrl}/api/v1/appointments/medical-reports`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenA}` },
+        body: bigForm,
+      },
+    );
+    assert.equal(bigUploadRes.status, 400);
+
+    // 4. Upload valid PDF under 5 MB -> 201
+    const validPdfBytes = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF");
+    const validForm = new FormData();
+    validForm.append(
+      "file",
+      new Blob([validPdfBytes], { type: "application/pdf" }),
+      "cbc-report.pdf",
+    );
+    const uploadRes = await fetch(
+      `${baseUrl}/api/v1/appointments/medical-reports`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${tokenA}` },
+        body: validForm,
+      },
+    );
+    assert.equal(uploadRes.status, 201);
+    const uploadBody = (await uploadRes.json()) as {
+      data: { file: MedicalReportFileDto };
+    };
+    const uploadedFile = uploadBody.data.file;
+    const uploadedFileId = uploadedFile.fileId;
+    assert.equal(uploadedFile.mimeType, "application/pdf");
+    assert.ok(uploadedFile.storagePath.startsWith(`patients/${patientAId}/`));
+
+    // 5. Book appointment with medicalDetails + uploaded report file
+    const medSlotId = new Types.ObjectId().toString();
+    store.slots.set(medSlotId, {
+      id: medSlotId,
+      doctorId,
+      doctorName: "Dr. Nusrat Jahan",
+      date: "2027-01-20",
+      startTime: "10:00",
+      endTime: "10:30",
+      startMinutes: 600,
+      consultationFee: 1200,
+      mode: "ONLINE",
+      isBooked: false,
+      doctorApproved: true,
+    });
+
+    const bookWithMedRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        slotId: medSlotId,
+        medicalDetails: {
+          patientPhone: "+8801711000000",
+          reasonForVisit: "Chest tightness",
+          symptomsDescription: "Intermittent chest discomfort after walking",
+          symptomDuration: "4 days",
+          medicalHistory: "Mild asthma",
+          currentMedications: "Salbutamol inhaler",
+          allergies: "Penicillin",
+          medicalReports: {
+            notes: "Recent ECG normal",
+            reportUrl: "https://example.com/reports/ecg-1",
+            files: [uploadedFile],
+          },
+        },
+      }),
+    });
+    assert.equal(bookWithMedRes.status, 201);
+    const bookWithMedBody = (await bookWithMedRes.json()) as {
+      data: { appointment: AppointmentDto };
+    };
+    const medApt = bookWithMedBody.data.appointment;
+    assert.equal(medApt.medicalDetails?.reasonForVisit, "Chest tightness");
+    assert.equal(
+      medApt.medicalDetails?.medicalReports?.files[0]?.fileId,
+      uploadedFileId,
+    );
+    assert.equal(
+      medApt.medicalDetails?.medicalReports?.files[0]?.storagePath,
+      uploadedFile.storagePath,
+    );
+
+    // 6. Signed URL authorization: patient & assigned doctor allowed; others blocked with 403
+    const patientSignedRes = await fetch(
+      `${baseUrl}/api/v1/appointments/${medApt.id}/reports/${uploadedFileId}`,
+      { headers: { Authorization: `Bearer ${tokenA}` } },
+    );
+    assert.equal(patientSignedRes.status, 200);
+    const patientSignedBody = (await patientSignedRes.json()) as {
+      data: { signedUrl: string; expiresInSeconds: number };
+    };
+    assert.ok(patientSignedBody.data.signedUrl.includes(uploadedFile.storagePath));
+    assert.equal(patientSignedBody.data.expiresInSeconds, 60);
+
+    const doctorSignedRes = await fetch(
+      `${baseUrl}/api/v1/appointments/${medApt.id}/reports/${uploadedFileId}`,
+      { headers: { Authorization: `Bearer ${assignedDoctorToken}` } },
+    );
+    assert.equal(doctorSignedRes.status, 200);
+
+    const otherPatientDownload = await fetch(
+      `${baseUrl}/api/v1/appointments/${medApt.id}/reports/${uploadedFileId}`,
+      { headers: { Authorization: `Bearer ${tokenB}` } },
+    );
+    assert.equal(otherPatientDownload.status, 403);
+
+    const otherDoctorDownload = await fetch(
+      `${baseUrl}/api/v1/appointments/${medApt.id}/reports/${uploadedFileId}`,
+      { headers: { Authorization: `Bearer ${otherDoctorToken}` } },
+    );
+    assert.equal(otherDoctorDownload.status, 403);
+
+    const adminDownload = await fetch(
+      `${baseUrl}/api/v1/appointments/${medApt.id}/reports/${uploadedFileId}`,
+      { headers: { Authorization: `Bearer ${adminToken}` } },
+    );
+    assert.equal(adminDownload.status, 403);
+  });
+
+  it("parses multipart/form-data image uploads with Multer without JSON parser interference", async () => {
+    const tokenA = await signToken("USER", patientAId);
+    const pngBytes = Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+    ]);
+    const imageForm = new FormData();
+    imageForm.append(
+      "file",
+      new Blob([pngBytes], { type: "image/png" }),
+      "xray-scan.png",
+    );
+
+    const res = await fetch(`${baseUrl}/api/v1/appointments/medical-reports`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${tokenA}` },
+      body: imageForm,
+    });
+    assert.equal(res.status, 201);
+    const body = (await res.json()) as {
+      success: boolean;
+      data: { file: MedicalReportFileDto };
+    };
+    assert.equal(body.success, true);
+    assert.equal(body.data.file.mimeType, "image/png");
+    assert.equal(body.data.file.originalName, "xray-scan.png");
   });
 });

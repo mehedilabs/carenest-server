@@ -31,3 +31,9 @@ export const STRIPE_SUCCESS_URL =
 export const STRIPE_CANCEL_URL =
   process.env.STRIPE_CANCEL_URL?.trim() ||
   `${CLIENT_URL}/dashboard/patient?payment=cancelled`;
+
+export const SUPABASE_URL = process.env.SUPABASE_URL?.trim() || "";
+export const SUPABASE_SERVICE_ROLE_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "";
+export const SUPABASE_MEDICAL_REPORTS_BUCKET =
+  process.env.SUPABASE_MEDICAL_REPORTS_BUCKET?.trim() || "medical-reports";
