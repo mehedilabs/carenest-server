@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { after, before, describe, it } from "node:test";
+import { after, before, describe, it, mock } from "node:test";
 import express from "express";
 import {
   SignJWT,
@@ -8,12 +8,17 @@ import {
   exportJWK,
   generateKeyPair,
 } from "jose";
-import { Types } from "mongoose";
+import mongoose, { Types } from "mongoose";
 import { createRequireAuth } from "../src/middlewares/auth.js";
 import errorHandler from "../src/middlewares/error-handler.js";
 import notFound from "../src/middlewares/not-found.js";
-import type { AppointmentStatus } from "../src/models/appointment.model.js";
+import {
+  AppointmentModel,
+  type AppointmentStatus,
+} from "../src/models/appointment.model.js";
 import { PaymentModel, type PaymentStatus, type RefundStatus } from "../src/models/payment.model.js";
+import { SlotModel } from "../src/models/slot.model.js";
+import { UserModel } from "../src/models/user.model.js";
 import {
   StripeWebhookEventModel,
   WEBHOOK_EVENT_STATUSES,
@@ -21,11 +26,12 @@ import {
 } from "../src/models/stripe-webhook-event.model.js";
 import { createPaymentRoutes } from "../src/routes/payment.routes.js";
 import { createWebhookRoutes } from "../src/routes/webhook.routes.js";
-import type {
-  CheckoutSessionResponse,
-  PaymentDto,
-  PaymentService,
-  WebhookResult,
+import {
+  createPaymentService,
+  type CheckoutSessionResponse,
+  type PaymentDto,
+  type PaymentService,
+  type WebhookResult,
 } from "../src/services/payment.service.js";
 import { AppError } from "../src/utils/app-error.js";
 import { verifyBetterAuthJwt, type JwksResolver } from "../src/utils/jwt.js";
@@ -77,18 +83,29 @@ function createMockStripeGateway() {
   const refundsCreated: { paymentIntentId: string; idempotencyKey: string }[] =
     [];
   const sessionsCreated: StripeCreateCheckoutParams[] = [];
+  const sessionsByIdempotencyKey = new Map<
+    string,
+    { id: string; url: string; paymentIntentId: string | null; status: string | null }
+  >();
 
   const gateway: StripeGateway = {
     async createCheckoutSession(params) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const existing = sessionsByIdempotencyKey.get(params.idempotencyKey);
+      if (existing) {
+        return existing;
+      }
       checkoutCounter += 1;
       sessionsCreated.push(params);
       const id = `cs_test_${checkoutCounter}`;
-      return {
+      const result = {
         id,
         url: `https://checkout.stripe.com/pay/${id}`,
         paymentIntentId: null,
         status: "open",
       };
+      sessionsByIdempotencyKey.set(params.idempotencyKey, result);
+      return result;
     },
     async expireCheckoutSession(sessionId) {
       if (failExpireOnce) {
@@ -268,6 +285,7 @@ function createInMemoryPaymentHarness() {
     const holdValid =
       appointment &&
       appointment.status === "PENDING_PAYMENT" &&
+      appointment.stripeCheckoutSessionId === session.id &&
       (!appointment.expiresAt || appointment.expiresAt > now);
     const slot = appointment ? slots.get(appointment.slotId) : undefined;
     const otherActive = appointment
@@ -350,46 +368,171 @@ function createInMemoryPaymentHarness() {
       if (appointment.patientId !== patientId) {
         throw new AppError("Forbidden", 403, "FORBIDDEN_OWNER");
       }
-      if (appointment.status !== "PENDING_PAYMENT") {
+      if (
+        appointment.status !== "PENDING_PAYMENT" &&
+        appointment.status !== "EXPIRED"
+      ) {
         throw new AppError(
           `Invalid appointment status ${appointment.status}`,
           409,
           "INVALID_APPOINTMENT_STATUS",
         );
       }
-      if (appointment.expiresAt && appointment.expiresAt <= new Date()) {
+
+      let targetAppointment = appointment;
+      const isExpiredHold =
+        appointment.status === "EXPIRED" ||
+        Boolean(appointment.expiresAt && appointment.expiresAt <= new Date());
+
+      if (isExpiredHold) {
         await expireHoldWithStripe(appointment);
-        throw new AppError("Hold expired", 409, "APPOINTMENT_EXPIRED");
+
+        const existingActive = Array.from(appointments.values()).find(
+          (a) =>
+            a.patientId === patientId &&
+            a.slotId === appointment.slotId &&
+            (a.status === "PENDING_PAYMENT" || a.status === "CONFIRMED"),
+        );
+
+        if (existingActive) {
+          if (existingActive.status !== "PENDING_PAYMENT") {
+            throw new AppError(
+              "Already confirmed",
+              409,
+              "INVALID_APPOINTMENT_STATUS",
+            );
+          }
+          targetAppointment = existingActive;
+        } else {
+          const slot = slots.get(appointment.slotId);
+          if (!slot || slot.isBooked) {
+            throw new AppError(
+              "This slot is no longer available because another patient reserved or booked it",
+              409,
+              "SLOT_NO_LONGER_AVAILABLE",
+            );
+          }
+          slot.isBooked = true;
+          const freshId = new Types.ObjectId().toString();
+          const freshApt: MockAppointment = {
+            id: freshId,
+            patientId,
+            doctorId: appointment.doctorId,
+            slotId: appointment.slotId,
+            doctorName: appointment.doctorName,
+            consultationFee: appointment.consultationFee,
+            status: "PENDING_PAYMENT",
+            expiresAt: new Date(Date.now() + 300_000),
+            paymentId: null,
+            stripeCheckoutSessionId: null,
+            paidAt: null,
+          };
+          appointments.set(freshId, freshApt);
+          targetAppointment = freshApt;
+        }
       }
 
       const existingPending = Array.from(payments.values()).find(
-        (p) => p.appointmentId === appointmentId && p.status === "PENDING",
+        (p) =>
+          p.appointmentId === targetAppointment.id && p.status === "PENDING",
       );
       if (existingPending) {
         return {
           checkoutUrl: `https://checkout.stripe.com/pay/${existingPending.stripeCheckoutSessionId}`,
           payment: existingPending,
+          appointment: {
+            id: targetAppointment.id,
+            patientId: targetAppointment.patientId,
+            doctorId: targetAppointment.doctorId,
+            slotId: targetAppointment.slotId,
+            doctorName: targetAppointment.doctorName,
+            doctorImage: null,
+            doctorSpecialty: null,
+            doctorDepartment: null,
+            patientName: "Patient",
+            date: "2026-12-25",
+            startTime: "10:00",
+            endTime: "10:30",
+            consultationFee: targetAppointment.consultationFee,
+            mode: "ONLINE",
+            status: targetAppointment.status,
+            slotAvailable: null,
+            expiresAt: targetAppointment.expiresAt?.toISOString() ?? null,
+            cancelledAt: null,
+            dismissedAt: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
         };
       }
 
+      const attemptCount = Array.from(payments.values()).filter(
+        (p) => p.appointmentId === targetAppointment.id,
+      ).length;
+      const attemptNumber = attemptCount + 1;
+      const paymentId = new Types.ObjectId().toString();
       const session = await mockStripe.gateway.createCheckoutSession({
-        amountInMinorUnits: appointment.consultationFee * 100,
+        amountInMinorUnits: targetAppointment.consultationFee * 100,
         currency: "bdt",
-        productName: `CareNest Consultation — ${appointment.doctorName}`,
+        productName: `CareNest Consultation — ${targetAppointment.doctorName}`,
         productDescription: "Consultation",
         successUrl: "http://localhost:3000/dashboard/patient?payment=success",
         cancelUrl: "http://localhost:3000/dashboard/patient?payment=cancelled",
-        metadata: { appointmentId, patientId },
-        idempotencyKey: `checkout-${appointmentId}`,
+        metadata: {
+          appointmentId: targetAppointment.id,
+          paymentId,
+          patientId,
+        },
+        idempotencyKey: `checkout-${targetAppointment.id}-attempt-${attemptNumber}`,
       });
+
+      // Simulate partial unique PENDING index enforcement on concurrent calls
+      const racedPending = Array.from(payments.values()).find(
+        (p) =>
+          p.appointmentId === targetAppointment.id && p.status === "PENDING",
+      );
+      if (racedPending) {
+        if (racedPending.stripeCheckoutSessionId !== session.id) {
+          await mockStripe.gateway
+            .expireCheckoutSession(session.id)
+            .catch(() => {});
+        }
+        return {
+          checkoutUrl: `https://checkout.stripe.com/pay/${racedPending.stripeCheckoutSessionId}`,
+          payment: racedPending,
+          appointment: {
+            id: targetAppointment.id,
+            patientId: targetAppointment.patientId,
+            doctorId: targetAppointment.doctorId,
+            slotId: targetAppointment.slotId,
+            doctorName: targetAppointment.doctorName,
+            doctorImage: null,
+            doctorSpecialty: null,
+            doctorDepartment: null,
+            patientName: "Patient",
+            date: "2026-12-25",
+            startTime: "10:00",
+            endTime: "10:30",
+            consultationFee: targetAppointment.consultationFee,
+            mode: "ONLINE",
+            status: targetAppointment.status,
+            slotAvailable: null,
+            expiresAt: targetAppointment.expiresAt?.toISOString() ?? null,
+            cancelledAt: null,
+            dismissedAt: null,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        };
+      }
 
       const now = new Date().toISOString();
       const payment: PaymentDto = {
-        id: new Types.ObjectId().toString(),
-        appointmentId,
+        id: paymentId,
+        appointmentId: targetAppointment.id,
         patientId,
-        doctorId: appointment.doctorId,
-        amount: appointment.consultationFee,
+        doctorId: targetAppointment.doctorId,
+        amount: targetAppointment.consultationFee,
         currency: "bdt",
         stripeCheckoutSessionId: session.id,
         stripePaymentIntentId: null,
@@ -400,20 +543,70 @@ function createInMemoryPaymentHarness() {
         transactionRef: null,
         paidAt: null,
         refundedAt: null,
+        dismissedAt: null,
         createdAt: now,
         updatedAt: now,
       };
       payments.set(payment.id, payment);
-      appointment.paymentId = payment.id;
-      appointment.stripeCheckoutSessionId = session.id;
+      targetAppointment.paymentId = payment.id;
+      targetAppointment.stripeCheckoutSessionId = session.id;
 
-      return { checkoutUrl: session.url, payment };
+      return {
+        checkoutUrl: session.url,
+        payment,
+        appointment: {
+          id: targetAppointment.id,
+          patientId: targetAppointment.patientId,
+          doctorId: targetAppointment.doctorId,
+          slotId: targetAppointment.slotId,
+          doctorName: targetAppointment.doctorName,
+          doctorImage: null,
+          doctorSpecialty: null,
+          doctorDepartment: null,
+          patientName: "Patient",
+          date: "2026-12-25",
+          startTime: "10:00",
+          endTime: "10:30",
+          consultationFee: targetAppointment.consultationFee,
+          mode: "ONLINE",
+          status: targetAppointment.status,
+          slotAvailable: null,
+          expiresAt: targetAppointment.expiresAt?.toISOString() ?? null,
+          cancelledAt: null,
+          dismissedAt: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      };
     },
 
     async listMyPayments(patientId: string) {
       return Array.from(payments.values()).filter(
-        (p) => p.patientId === patientId,
+        (p) => p.patientId === patientId && !p.dismissedAt,
       );
+    },
+
+    async dismissPayment(patientId: string, paymentId: string) {
+      const payment = payments.get(paymentId);
+      if (!payment) {
+        throw new AppError("Payment record not found", 404, "PAYMENT_NOT_FOUND");
+      }
+      if (payment.patientId !== patientId) {
+        throw new AppError(
+          "Forbidden: you do not have permission to dismiss this payment",
+          403,
+          "FORBIDDEN_OWNER",
+        );
+      }
+      if (payment.status === "PAID") {
+        throw new AppError(
+          "Paid transactions cannot be dismissed",
+          409,
+          "PAID_PAYMENT_CANNOT_BE_DISMISSED",
+        );
+      }
+      payment.dismissedAt = payment.dismissedAt ?? new Date().toISOString();
+      return { ...payment };
     },
 
     async getAppointmentPayment(patientId: string, appointmentId: string) {
@@ -717,7 +910,7 @@ describe("Stripe Checkout, Webhook, Expiry & Refund Safety", () => {
     );
     assert.equal(harness.mockStripe.sessionsCreated.length, countBefore);
 
-    // Expired hold cannot start checkout
+    // Expired hold with free slot -> creates fresh PENDING_PAYMENT appointment & distinct Checkout Session, preserving old EXPIRED history
     const expiredApt = seedAppointment({
       patientId: patientAId,
       expiresInMs: -5000,
@@ -730,7 +923,65 @@ describe("Stripe Checkout, Webhook, Expiry & Refund Safety", () => {
       },
       body: JSON.stringify({ appointmentId: expiredApt.id }),
     });
-    assert.equal(expRes.status, 409);
+    assert.equal(expRes.status, 201);
+    const expBody = (await expRes.json()) as {
+      data: CheckoutSessionResponse;
+    };
+    assert.notEqual(expBody.data.appointment.id, expiredApt.id);
+    assert.equal(expBody.data.appointment.status, "PENDING_PAYMENT");
+    assert.equal(harness.appointments.get(expiredApt.id)?.status, "EXPIRED");
+
+    // Re-clicking Pay Now on old EXPIRED appointment reuses active PENDING_PAYMENT appointment instead of creating duplicate
+    const reuseRes = await fetch(`${baseUrl}/api/v1/payments/checkout`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ appointmentId: expiredApt.id }),
+    });
+    assert.equal(reuseRes.status, 201);
+    const reuseBody = (await reuseRes.json()) as {
+      data: CheckoutSessionResponse;
+    };
+    assert.equal(reuseBody.data.appointment.id, expBody.data.appointment.id);
+    assert.equal(
+      reuseBody.data.payment.stripeCheckoutSessionId,
+      expBody.data.payment.stripeCheckoutSessionId,
+    );
+
+    // Expired hold when another patient has already booked the slot -> 409 SLOT_NO_LONGER_AVAILABLE
+    const takenExpiredApt = seedAppointment({
+      patientId: patientAId,
+      status: "EXPIRED",
+      expiresInMs: -5000,
+    });
+    // Slot remains booked by another patient
+    const otherActiveId = new Types.ObjectId().toString();
+    harness.appointments.set(otherActiveId, {
+      id: otherActiveId,
+      patientId: patientBId,
+      doctorId,
+      slotId: takenExpiredApt.slotId,
+      doctorName: "Dr. Nusrat Jahan",
+      consultationFee: 1200,
+      status: "CONFIRMED",
+      expiresAt: null,
+      paymentId: null,
+      stripeCheckoutSessionId: null,
+      paidAt: new Date().toISOString(),
+    });
+    const blockedRes = await fetch(`${baseUrl}/api/v1/payments/checkout`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ appointmentId: takenExpiredApt.id }),
+    });
+    assert.equal(blockedRes.status, 409);
+    const blockedBody = (await blockedRes.json()) as { code?: string };
+    assert.equal(blockedBody.code, "SLOT_NO_LONGER_AVAILABLE");
   });
 
   it("rejects invalid webhook signatures, confirms appointment on completed webhook, and handles duplicate events idempotently", async () => {
@@ -985,6 +1236,15 @@ describe("Stripe Checkout, Webhook, Expiry & Refund Safety", () => {
     );
     assert.equal(hasPaidUnique, true);
 
+    const hasPendingUnique = paymentIndexes.some(
+      ([fields, options]) =>
+        fields.appointmentId === 1 &&
+        options?.unique === true &&
+        (options?.partialFilterExpression as { status?: string })?.status ===
+          "PENDING",
+    );
+    assert.equal(hasPendingUnique, true);
+
     const eventPath = StripeWebhookEventModel.schema.path("eventId");
     assert.ok(eventPath);
     const statusPath = StripeWebhookEventModel.schema.path("status");
@@ -1173,5 +1433,287 @@ describe("Stripe Checkout, Webhook, Expiry & Refund Safety", () => {
       (p) => p.appointmentId === apt4.id,
     );
     assert.equal(apt4Payment?.status, "REFUNDED");
+
+    // 5. Concurrent checkout requests for the same active appointment create only 1 PENDING payment and 1 Stripe session
+    const concApt = seedAppointment({ patientId: patientAId });
+    const sessionsBeforeConc = harness.mockStripe.sessionsCreated.length;
+    const [concRes1, concRes2] = await Promise.all([
+      fetch(`${baseUrl}/api/v1/payments/checkout`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ appointmentId: concApt.id }),
+      }),
+      fetch(`${baseUrl}/api/v1/payments/checkout`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tokenA}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ appointmentId: concApt.id }),
+      }),
+    ]);
+    assert.equal(concRes1.status, 201);
+    assert.equal(concRes2.status, 201);
+    const concBody1 = (await concRes1.json()) as {
+      data: CheckoutSessionResponse;
+    };
+    const concBody2 = (await concRes2.json()) as {
+      data: CheckoutSessionResponse;
+    };
+    assert.equal(concBody1.data.payment.id, concBody2.data.payment.id);
+    assert.equal(
+      concBody1.data.payment.stripeCheckoutSessionId,
+      concBody2.data.payment.stripeCheckoutSessionId,
+    );
+    assert.equal(
+      harness.mockStripe.sessionsCreated.length,
+      sessionsBeforeConc + 1,
+    );
+    const pendingForConc = Array.from(harness.payments.values()).filter(
+      (p) => p.appointmentId === concApt.id && p.status === "PENDING",
+    );
+    assert.equal(pendingForConc.length, 1);
+  });
+
+  it("recovers winning PENDING payment on 11000 conflict and expires orphaned Stripe session", async () => {
+    const patientId = new Types.ObjectId();
+    const doctorId = new Types.ObjectId();
+    const slotId = new Types.ObjectId();
+    const appointmentId = new Types.ObjectId();
+    const winningPaymentId = new Types.ObjectId();
+    const now = new Date();
+    const futureExpiry = new Date(now.getTime() + 4 * 60_000);
+
+    const appointmentDoc = {
+      _id: appointmentId,
+      patientId,
+      doctorId,
+      slotId,
+      doctorName: "Dr. Race Test",
+      patientName: "Patient Race",
+      date: "2026-12-25",
+      startTime: "10:00",
+      endTime: "10:30",
+      consultationFee: 1500,
+      mode: "ONLINE",
+      status: "PENDING_PAYMENT",
+      expiresAt: futureExpiry,
+      cancelledAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const winningPaymentDoc = {
+      _id: winningPaymentId,
+      appointmentId,
+      patientId,
+      doctorId,
+      amount: 1500,
+      currency: "bdt",
+      stripeCheckoutSessionId: "cs_winner_1",
+      stripeCheckoutUrl: "https://checkout.stripe.com/pay/cs_winner_1",
+      stripePaymentIntentId: null,
+      status: "PENDING",
+      refundStatus: "NONE",
+      refundId: null,
+      refundReason: null,
+      refundedAt: null,
+      paidAt: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const expiredIds: string[] = [];
+    const gateway = {
+      async createCheckoutSession() {
+        return {
+          id: "cs_orphan_2",
+          url: "https://checkout.stripe.com/pay/cs_orphan_2",
+          paymentIntentId: null,
+          status: "open",
+        };
+      },
+      async expireCheckoutSession(sessionId: string) {
+        expiredIds.push(sessionId);
+        return { status: "expired" };
+      },
+      async retrieveCheckoutSession() {
+        throw new Error("Unexpected retrieveCheckoutSession");
+      },
+      async createRefund() {
+        throw new Error("Unexpected createRefund");
+      },
+      constructWebhookEvent() {
+        throw new Error("Unexpected constructWebhookEvent");
+      },
+    };
+
+    const service = createPaymentService(gateway);
+
+    mock.method(UserModel, "findOne", () => ({
+      lean: async () => ({
+        _id: patientId,
+        role: "USER",
+        email: "patient@example.com",
+        name: "Patient Race",
+      }),
+    }));
+    mock.method(AppointmentModel, "findById", () => ({
+      lean: async () => appointmentDoc,
+    }));
+    mock.method(SlotModel, "findById", () => ({
+      lean: async () => ({
+        _id: slotId,
+        isBooked: true,
+      }),
+    }));
+
+    let paymentFindCount = 0;
+    mock.method(PaymentModel, "findOne", () => ({
+      session() {
+        return this;
+      },
+      lean: async () => {
+        paymentFindCount += 1;
+        // 1st call: pre-check before Stripe sees no PENDING payment yet
+        // 2nd call: catch(11000) fallback sees winning PENDING payment from concurrent request
+        return paymentFindCount === 1 ? null : winningPaymentDoc;
+      },
+    }));
+    mock.method(PaymentModel, "countDocuments", async () => 1);
+    mock.method(mongoose, "startSession", async () => ({
+      async withTransaction() {
+        const dupErr = Object.assign(new Error("E11000 duplicate key error"), {
+          code: 11000,
+        });
+        throw dupErr;
+      },
+      async endSession() {},
+    }));
+
+    try {
+      const result = await service.createCheckoutSession(
+        patientId.toString(),
+        appointmentId.toString(),
+      );
+      assert.equal(result.payment.id, winningPaymentId.toString());
+      assert.equal(result.payment.stripeCheckoutSessionId, "cs_winner_1");
+      assert.equal(
+        result.checkoutUrl,
+        "https://checkout.stripe.com/pay/cs_winner_1",
+      );
+      assert.deepEqual(expiredIds, ["cs_orphan_2"]);
+    } finally {
+      mock.restoreAll();
+    }
+  });
+
+  it("enforces payment dismissal ownership/PAID protection, hides dismissed unpaid records from /my, and preserves DB records", async () => {
+    const tokenA = await signToken("USER", patientAId);
+    const tokenB = await signToken("USER", patientBId);
+
+    // Seed an unpaid (EXPIRED) and a PAID payment for Patient A
+    const aptUnpaid = seedAppointment({ patientId: patientAId, status: "EXPIRED" });
+    const unpaidId = new Types.ObjectId().toString();
+    harness.payments.set(unpaidId, {
+      id: unpaidId,
+      appointmentId: aptUnpaid.id,
+      patientId: patientAId,
+      doctorId: aptUnpaid.doctorId,
+      amount: 1500,
+      currency: "bdt",
+      stripeCheckoutSessionId: "cs_unpaid_dismiss_1",
+      stripePaymentIntentId: null,
+      status: "EXPIRED",
+      refundStatus: "NONE",
+      stripeRefundId: null,
+      refundReason: null,
+      transactionRef: null,
+      paidAt: null,
+      refundedAt: null,
+      dismissedAt: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const aptPaid = seedAppointment({ patientId: patientAId, status: "CONFIRMED" });
+    const paidId = new Types.ObjectId().toString();
+    harness.payments.set(paidId, {
+      id: paidId,
+      appointmentId: aptPaid.id,
+      patientId: patientAId,
+      doctorId: aptPaid.doctorId,
+      amount: 1500,
+      currency: "bdt",
+      stripeCheckoutSessionId: "cs_paid_protect_1",
+      stripePaymentIntentId: "pi_paid_protect_1",
+      status: "PAID",
+      refundStatus: "NONE",
+      stripeRefundId: null,
+      refundReason: null,
+      transactionRef: "pi_paid_protect_1",
+      paidAt: new Date().toISOString(),
+      refundedAt: null,
+      dismissedAt: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    // Patient B cannot dismiss Patient A's unpaid payment -> 403
+    const forbiddenRes = await fetch(
+      `${baseUrl}/api/v1/payments/${unpaidId}/dismiss`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${tokenB}` },
+      },
+    );
+    assert.equal(forbiddenRes.status, 403);
+
+    // Patient A cannot dismiss a PAID payment -> 409
+    const paidDismissRes = await fetch(
+      `${baseUrl}/api/v1/payments/${paidId}/dismiss`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${tokenA}` },
+      },
+    );
+    assert.equal(paidDismissRes.status, 409);
+
+    // Patient A can dismiss an unpaid (EXPIRED) payment -> 200
+    const dismissOkRes = await fetch(
+      `${baseUrl}/api/v1/payments/${unpaidId}/dismiss`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${tokenA}` },
+      },
+    );
+    assert.equal(dismissOkRes.status, 200);
+    const dismissOkBody = (await dismissOkRes.json()) as {
+      data: { payment: PaymentDto };
+    };
+    assert.ok(dismissOkBody.data.payment.dismissedAt);
+
+    // Record stays in storage for Admin audit
+    assert.ok(harness.payments.has(unpaidId));
+
+    // Dismissed unpaid payment is hidden from GET /api/v1/payments/my while PAID remains visible
+    const listRes = await fetch(`${baseUrl}/api/v1/payments/my`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(listRes.status, 200);
+    const listBody = (await listRes.json()) as {
+      data: { payments: PaymentDto[] };
+    };
+    assert.equal(
+      listBody.data.payments.some((p) => p.id === unpaidId),
+      false,
+    );
+    assert.equal(
+      listBody.data.payments.some((p) => p.id === paidId),
+      true,
+    );
   });
 });

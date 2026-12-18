@@ -24,7 +24,15 @@ import {
   type StripeGateway,
   type StripeWebhookEventPayload,
 } from "../utils/stripe.js";
-import { expireStaleHolds } from "./appointment.service.js";
+import {
+  expireStaleHolds,
+  mapAppointmentDto,
+  reconcileExpiredHoldsWithStripe,
+  SLOT_HOLD_DURATION_MS,
+  type AppointmentDto,
+} from "./appointment.service.js";
+import { getCurrentDhakaDateTime } from "./doctor.service.js";
+import { OperatorApplicationModel } from "../models/operator-application.model.js";
 
 export interface PaymentDto {
   id: string;
@@ -42,6 +50,11 @@ export interface PaymentDto {
   transactionRef: string | null;
   paidAt: string | null;
   refundedAt: string | null;
+  dismissedAt: string | null;
+  doctorName?: string | null;
+  appointmentDate?: string | null;
+  appointmentStartTime?: string | null;
+  appointmentEndTime?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -49,6 +62,7 @@ export interface PaymentDto {
 export interface CheckoutSessionResponse {
   checkoutUrl: string;
   payment: PaymentDto;
+  appointment: AppointmentDto;
 }
 
 export interface WebhookResult {
@@ -63,6 +77,7 @@ export interface PaymentService {
     appointmentId: string,
   ): Promise<CheckoutSessionResponse>;
   listMyPayments(patientId: string): Promise<PaymentDto[]>;
+  dismissPayment(patientId: string, paymentId: string): Promise<PaymentDto>;
   getAppointmentPayment(
     patientId: string,
     appointmentId: string,
@@ -92,7 +107,17 @@ function parseObjectId(id: string, label: string): Types.ObjectId {
   return new Types.ObjectId(id);
 }
 
-function mapPaymentDto(payment: PaymentDocument): PaymentDto {
+export interface PaymentAppointmentEnrichment {
+  doctorName?: string | null;
+  appointmentDate?: string | null;
+  appointmentStartTime?: string | null;
+  appointmentEndTime?: string | null;
+}
+
+function mapPaymentDto(
+  payment: PaymentDocument,
+  enrichment: PaymentAppointmentEnrichment = {},
+): PaymentDto {
   return {
     id: payment._id.toString(),
     appointmentId: payment.appointmentId.toString(),
@@ -109,6 +134,19 @@ function mapPaymentDto(payment: PaymentDocument): PaymentDto {
     transactionRef: payment.transactionRef ?? null,
     paidAt: payment.paidAt ? payment.paidAt.toISOString() : null,
     refundedAt: payment.refundedAt ? payment.refundedAt.toISOString() : null,
+    dismissedAt: payment.dismissedAt ? payment.dismissedAt.toISOString() : null,
+    ...(enrichment.doctorName !== undefined
+      ? { doctorName: enrichment.doctorName }
+      : {}),
+    ...(enrichment.appointmentDate !== undefined
+      ? { appointmentDate: enrichment.appointmentDate }
+      : {}),
+    ...(enrichment.appointmentStartTime !== undefined
+      ? { appointmentStartTime: enrichment.appointmentStartTime }
+      : {}),
+    ...(enrichment.appointmentEndTime !== undefined
+      ? { appointmentEndTime: enrichment.appointmentEndTime }
+      : {}),
     createdAt: payment.createdAt.toISOString(),
     updatedAt: payment.updatedAt.toISOString(),
   };
@@ -310,6 +348,7 @@ export function createPaymentService(
 
         const isHoldStillValid =
           appointment.status === "PENDING_PAYMENT" &&
+          appointment.stripeCheckoutSessionId === stripeSessionId &&
           (!appointment.expiresAt || appointment.expiresAt > now);
 
         const slot = await SlotModel.findById(appointment.slotId)
@@ -527,7 +566,13 @@ export function createPaymentService(
         );
       }
 
-      if (appointment.status !== "PENDING_PAYMENT") {
+      let targetAppointment = appointment;
+      const isExpiredHold =
+        appointment.status === "EXPIRED" ||
+        (appointment.status === "PENDING_PAYMENT" &&
+          Boolean(appointment.expiresAt && appointment.expiresAt <= now));
+
+      if (appointment.status !== "PENDING_PAYMENT" && appointment.status !== "EXPIRED") {
         throw new AppError(
           `Payment cannot be initiated because appointment status is ${appointment.status}`,
           409,
@@ -535,29 +580,159 @@ export function createPaymentService(
         );
       }
 
-      if (appointment.expiresAt && appointment.expiresAt <= now) {
-        await expireStaleHolds({ slotId: appointment.slotId }, now);
-        throw new AppError(
-          "Reservation hold has expired. Please select an available slot again.",
-          409,
-          "APPOINTMENT_EXPIRED",
+      if (isExpiredHold) {
+        // Reconcile any stale Stripe Checkout hold on this slot outside any transaction
+        await reconcileExpiredHoldsWithStripe(
+          { slotId: appointment.slotId },
+          now,
         );
+
+        const rebookSession = await mongoose.startSession();
+        try {
+          await rebookSession.withTransaction(async () => {
+            const txNow = new Date();
+            const dhakaNow = getCurrentDhakaDateTime(txNow);
+
+            await expireStaleHolds(
+              { slotId: appointment.slotId },
+              txNow,
+              rebookSession,
+            );
+
+            // Check if the same patient already has an active or confirmed appointment for this slot
+            const existingPatientAppointment =
+              await AppointmentModel.findOne({
+                patientId: patientObjectId,
+                slotId: appointment.slotId,
+                status: { $in: ["PENDING_PAYMENT", "CONFIRMED", "COMPLETED"] },
+              })
+                .sort({ createdAt: -1 })
+                .session(rebookSession)
+                .lean<AppointmentDocument | null>();
+
+            if (existingPatientAppointment) {
+              if (existingPatientAppointment.status !== "PENDING_PAYMENT") {
+                throw new AppError(
+                  `You already have a ${existingPatientAppointment.status.toLowerCase()} appointment for this slot`,
+                  409,
+                  "INVALID_APPOINTMENT_STATUS",
+                );
+              }
+              targetAppointment = existingPatientAppointment;
+              return;
+            }
+
+            const reservedSlot = await SlotModel.findOneAndUpdate(
+              { _id: appointment.slotId, isBooked: false },
+              { $set: { isBooked: true } },
+              { returnDocument: "after", session: rebookSession },
+            ).lean<SlotDocument | null>();
+
+            if (!reservedSlot) {
+              throw new AppError(
+                "This slot is no longer available because another patient reserved or booked it",
+                409,
+                "SLOT_NO_LONGER_AVAILABLE",
+              );
+            }
+
+            if (
+              reservedSlot.date < dhakaNow.date ||
+              (reservedSlot.date === dhakaNow.date &&
+                reservedSlot.startMinutes <= dhakaNow.minutes)
+            ) {
+              throw new AppError(
+                "Consultation slot is in the past and cannot be booked",
+                409,
+                "SLOT_IN_PAST",
+              );
+            }
+
+            const [doctor, approvedApplication] = await Promise.all([
+              UserModel.findOne(
+                {
+                  _id: reservedSlot.doctorId,
+                  role: "OPERATOR",
+                  operatorVerified: true,
+                },
+                { name: 1 },
+              )
+                .session(rebookSession)
+                .lean<{ name: string } | null>(),
+              OperatorApplicationModel.findOne(
+                { userId: reservedSlot.doctorId, status: "APPROVED" },
+                { _id: 1 },
+              )
+                .session(rebookSession)
+                .lean<{ _id: Types.ObjectId } | null>(),
+            ]);
+
+            if (!doctor || !approvedApplication) {
+              throw new AppError(
+                "Doctor is not verified or approved for booking",
+                409,
+                "DOCTOR_NOT_VERIFIED",
+              );
+            }
+
+            const freshExpiresAt = new Date(
+              txNow.getTime() + SLOT_HOLD_DURATION_MS,
+            );
+            const [freshAppointment] = await AppointmentModel.create(
+              [
+                {
+                  patientId: patientObjectId,
+                  doctorId: reservedSlot.doctorId,
+                  slotId: reservedSlot._id,
+                  doctorName: doctor.name,
+                  patientName: patient.name,
+                  date: reservedSlot.date,
+                  startTime: reservedSlot.startTime,
+                  endTime: reservedSlot.endTime,
+                  consultationFee: reservedSlot.consultationFee,
+                  mode: reservedSlot.mode,
+                  status: "PENDING_PAYMENT",
+                  expiresAt: freshExpiresAt,
+                  cancelledAt: null,
+                },
+              ],
+              { session: rebookSession },
+            );
+
+            if (!freshAppointment) {
+              throw new AppError("Failed to create fresh reservation", 500);
+            }
+
+            targetAppointment = freshAppointment.toObject();
+          });
+        } catch (error) {
+          if (isDuplicateKeyError(error)) {
+            throw new AppError(
+              "This slot is no longer available because another patient reserved or booked it",
+              409,
+              "SLOT_NO_LONGER_AVAILABLE",
+            );
+          }
+          throw error;
+        } finally {
+          await rebookSession.endSession();
+        }
+      } else {
+        const slot = await SlotModel.findById(targetAppointment.slotId).lean<
+          SlotDocument | null
+        >();
+        if (!slot || !slot.isBooked) {
+          throw new AppError(
+            "Consultation slot is no longer reserved for this appointment",
+            409,
+            "SLOT_NO_LONGER_AVAILABLE",
+          );
+        }
       }
 
-      const slot = await SlotModel.findById(appointment.slotId).lean<
-        SlotDocument | null
-      >();
-      if (!slot || !slot.isBooked) {
-        throw new AppError(
-          "Consultation slot is no longer reserved for this appointment",
-          409,
-          "SLOT_NOT_RESERVED",
-        );
-      }
-
-      // Idempotency: return existing active PENDING Checkout Session if present
+      // Idempotency: return existing active PENDING Checkout Session if present for targetAppointment
       const existingPendingPayment = await PaymentModel.findOne({
-        appointmentId: appointment._id,
+        appointmentId: targetAppointment._id,
         status: "PENDING",
       }).lean<PaymentDocument | null>();
 
@@ -565,28 +740,38 @@ export function createPaymentService(
         return {
           checkoutUrl: existingPendingPayment.stripeCheckoutUrl,
           payment: mapPaymentDto(existingPendingPayment),
+          appointment: mapAppointmentDto(targetAppointment),
         };
       }
 
-      const amountInMinorUnits = Math.round(appointment.consultationFee * 100);
+      const amountInMinorUnits = Math.round(
+        targetAppointment.consultationFee * 100,
+      );
       if (amountInMinorUnits <= 0) {
         throw new AppError("Invalid consultation fee amount", 400);
       }
 
+      const paymentObjectId = new Types.ObjectId();
+      const existingAttemptCount = await PaymentModel.countDocuments({
+        appointmentId: targetAppointment._id,
+      });
+      const attemptNumber = existingAttemptCount + 1;
+
       const sessionResult = await gateway.createCheckoutSession({
         amountInMinorUnits,
         currency: STRIPE_CURRENCY,
-        productName: `CareNest Consultation — ${appointment.doctorName}`,
-        productDescription: `${appointment.date} ${appointment.startTime}-${appointment.endTime} (${appointment.mode})`,
+        productName: `CareNest Consultation — ${targetAppointment.doctorName}`,
+        productDescription: `${targetAppointment.date} ${targetAppointment.startTime}-${targetAppointment.endTime} (${targetAppointment.mode})`,
         ...(patient.email ? { customerEmail: patient.email } : {}),
-        successUrl: `${STRIPE_SUCCESS_URL}&appointmentId=${appointment._id.toString()}`,
-        cancelUrl: `${STRIPE_CANCEL_URL}&appointmentId=${appointment._id.toString()}`,
+        successUrl: `${STRIPE_SUCCESS_URL}&appointmentId=${targetAppointment._id.toString()}`,
+        cancelUrl: `${STRIPE_CANCEL_URL}&appointmentId=${targetAppointment._id.toString()}`,
         metadata: {
-          appointmentId: appointment._id.toString(),
+          appointmentId: targetAppointment._id.toString(),
+          paymentId: paymentObjectId.toString(),
           patientId: patientObjectId.toString(),
-          doctorId: appointment.doctorId.toString(),
+          doctorId: targetAppointment.doctorId.toString(),
         },
-        idempotencyKey: `checkout-${appointment._id.toString()}`,
+        idempotencyKey: `checkout-${targetAppointment._id.toString()}-attempt-${attemptNumber}`,
       });
 
       const txSession = await mongoose.startSession();
@@ -595,7 +780,10 @@ export function createPaymentService(
 
         await txSession.withTransaction(async () => {
           const existingInsideTx = await PaymentModel.findOne({
-            stripeCheckoutSessionId: sessionResult.id,
+            $or: [
+              { stripeCheckoutSessionId: sessionResult.id },
+              { appointmentId: targetAppointment._id, status: "PENDING" },
+            ],
           })
             .session(txSession)
             .lean<PaymentDocument | null>();
@@ -608,10 +796,11 @@ export function createPaymentService(
           const [created] = await PaymentModel.create(
             [
               {
-                appointmentId: appointment._id,
+                _id: paymentObjectId,
+                appointmentId: targetAppointment._id,
                 patientId: patientObjectId,
-                doctorId: appointment.doctorId,
-                amount: appointment.consultationFee,
+                doctorId: targetAppointment.doctorId,
+                amount: targetAppointment.consultationFee,
                 currency: STRIPE_CURRENCY,
                 stripeCheckoutSessionId: sessionResult.id,
                 stripeCheckoutUrl: sessionResult.url,
@@ -626,16 +815,20 @@ export function createPaymentService(
           savedPayment = created ?? null;
 
           if (savedPayment) {
-            await AppointmentModel.updateOne(
-              { _id: appointment._id, status: "PENDING_PAYMENT" },
+            const updatedApt = await AppointmentModel.findOneAndUpdate(
+              { _id: targetAppointment._id, status: "PENDING_PAYMENT" },
               {
                 $set: {
                   paymentId: savedPayment._id,
                   stripeCheckoutSessionId: sessionResult.id,
                 },
               },
-              { session: txSession },
-            );
+              { returnDocument: "after", session: txSession },
+            ).lean<AppointmentDocument | null>();
+
+            if (updatedApt) {
+              targetAppointment = updatedApt;
+            }
           }
         });
 
@@ -643,10 +836,37 @@ export function createPaymentService(
           throw new AppError("Failed to persist payment record", 500);
         }
 
+        const persistedPayment = savedPayment as PaymentDocument;
+
+        if (persistedPayment.stripeCheckoutSessionId !== sessionResult.id) {
+          await gateway.expireCheckoutSession(sessionResult.id).catch(() => {});
+        }
+
         return {
-          checkoutUrl: sessionResult.url,
-          payment: mapPaymentDto(savedPayment),
+          checkoutUrl: persistedPayment.stripeCheckoutUrl,
+          payment: mapPaymentDto(persistedPayment),
+          appointment: mapAppointmentDto(targetAppointment),
         };
+      } catch (error) {
+        if (isDuplicateKeyError(error)) {
+          const existingPending = await PaymentModel.findOne({
+            appointmentId: targetAppointment._id,
+            status: "PENDING",
+          }).lean<PaymentDocument | null>();
+
+          if (existingPending) {
+            if (existingPending.stripeCheckoutSessionId !== sessionResult.id) {
+              await gateway.expireCheckoutSession(sessionResult.id).catch(() => {});
+            }
+
+            return {
+              checkoutUrl: existingPending.stripeCheckoutUrl,
+              payment: mapPaymentDto(existingPending),
+              appointment: mapAppointmentDto(targetAppointment),
+            };
+          }
+        }
+        throw error;
       } finally {
         await txSession.endSession();
       }
@@ -668,11 +888,100 @@ export function createPaymentService(
         );
       }
 
-      const payments = await PaymentModel.find({ patientId: patientObjectId })
+      const payments = await PaymentModel.find({
+        patientId: patientObjectId,
+        dismissedAt: null,
+      })
         .sort({ createdAt: -1 })
         .lean<PaymentDocument[]>();
 
-      return payments.map(mapPaymentDto);
+      if (payments.length === 0) {
+        return [];
+      }
+
+      const appointmentIds = Array.from(
+        new Set(payments.map((p) => p.appointmentId.toString())),
+      ).map((id) => new Types.ObjectId(id));
+
+      const relatedAppointments = await AppointmentModel.find(
+        { _id: { $in: appointmentIds } },
+        { doctorName: 1, date: 1, startTime: 1, endTime: 1 },
+      ).lean<
+        {
+          _id: Types.ObjectId;
+          doctorName?: string;
+          date?: string;
+          startTime?: string;
+          endTime?: string;
+        }[]
+      >();
+
+      const appointmentMap = new Map(
+        relatedAppointments.map((a) => [a._id.toString(), a]),
+      );
+
+      return payments.map((p) => {
+        const apt = appointmentMap.get(p.appointmentId.toString());
+        return mapPaymentDto(p, {
+          doctorName: apt?.doctorName ?? null,
+          appointmentDate: apt?.date ?? null,
+          appointmentStartTime: apt?.startTime ?? null,
+          appointmentEndTime: apt?.endTime ?? null,
+        });
+      });
+    },
+
+    async dismissPayment(
+      patientId: string,
+      paymentId: string,
+    ): Promise<PaymentDto> {
+      const patientObjectId = parseObjectId(patientId, "patient ID");
+      const paymentObjectId = parseObjectId(paymentId, "payment ID");
+      const now = new Date();
+
+      const existing = await PaymentModel.findById(paymentObjectId).lean<
+        PaymentDocument | null
+      >();
+
+      if (!existing) {
+        throw new AppError("Payment record not found", 404, "PAYMENT_NOT_FOUND");
+      }
+
+      if (existing.patientId.toString() !== patientObjectId.toString()) {
+        throw new AppError(
+          "Forbidden: you do not have permission to dismiss this payment",
+          403,
+          "FORBIDDEN_OWNER",
+        );
+      }
+
+      if (existing.status === "PAID") {
+        throw new AppError(
+          "Paid transactions cannot be dismissed",
+          409,
+          "PAID_PAYMENT_CANNOT_BE_DISMISSED",
+        );
+      }
+
+      const updated = await PaymentModel.findOneAndUpdate(
+        {
+          _id: paymentObjectId,
+          patientId: patientObjectId,
+          status: { $ne: "PAID" },
+        },
+        {
+          $set: {
+            dismissedAt: existing.dismissedAt ?? now,
+          },
+        },
+        { returnDocument: "after" },
+      ).lean<PaymentDocument | null>();
+
+      if (!updated) {
+        throw new AppError("Failed to dismiss payment record", 409);
+      }
+
+      return mapPaymentDto(updated);
     },
 
     async getAppointmentPayment(

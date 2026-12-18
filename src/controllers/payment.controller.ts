@@ -59,6 +59,26 @@ export function createPaymentController(service: PaymentService) {
       }
     },
 
+    dismissPayment: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const patientId = req.user?.id;
+        if (!patientId) {
+          sendError(res, "Unauthorized: authentication required", 401);
+          return;
+        }
+
+        const paymentId = String(req.params.paymentId ?? "");
+        const payment = await service.dismissPayment(patientId, paymentId);
+        sendSuccess(res, "Payment record dismissed successfully", { payment });
+      } catch (error) {
+        next(error);
+      }
+    },
+
     getAppointmentPayment: async (
       req: Request,
       res: Response,

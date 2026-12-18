@@ -84,5 +84,31 @@ export function createAppointmentController(service: AppointmentService) {
         next(error);
       }
     },
+
+    dismissAppointment: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const patientId = req.user?.id;
+        if (!patientId) {
+          sendError(res, "Unauthorized: authentication required", 401);
+          return;
+        }
+
+        const appointmentId = String(req.params.appointmentId ?? "");
+        const appointment = await service.dismissAppointment(
+          patientId,
+          appointmentId,
+        );
+
+        sendSuccess(res, "Appointment dismissed successfully", {
+          appointment,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
   };
 }

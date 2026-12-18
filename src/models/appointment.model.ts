@@ -27,6 +27,7 @@ export interface AppointmentDocument {
   status: AppointmentStatus;
   expiresAt?: Date | null;
   cancelledAt?: Date | null;
+  dismissedAt?: Date | null;
   paymentId?: Types.ObjectId | null;
   stripeCheckoutSessionId?: string | null;
   paidAt?: Date | null;
@@ -66,6 +67,7 @@ const appointmentSchema = new Schema<AppointmentDocument>(
     },
     expiresAt: { type: Date, default: null },
     cancelledAt: { type: Date, default: null },
+    dismissedAt: { type: Date, default: null },
     paymentId: { type: Schema.Types.ObjectId, ref: "Payment", default: null },
     stripeCheckoutSessionId: { type: String, default: null },
     paidAt: { type: Date, default: null },

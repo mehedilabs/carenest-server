@@ -282,6 +282,9 @@ function createInMemoryAppointmentService() {
           doctorId: slot.doctorId,
           slotId: slot.id,
           doctorName: slot.doctorName,
+          doctorImage: null,
+          doctorSpecialty: null,
+          doctorDepartment: null,
           patientName,
           date: slot.date,
           startTime: slot.startTime,
@@ -289,8 +292,10 @@ function createInMemoryAppointmentService() {
           consultationFee: slot.consultationFee,
           mode: slot.mode,
           status: "PENDING_PAYMENT",
+          slotAvailable: null,
           expiresAt: expiresAt.toISOString(),
           cancelledAt: null,
+          dismissedAt: null,
           createdAt: now.toISOString(),
           updatedAt: now.toISOString(),
         };
@@ -308,7 +313,27 @@ function createInMemoryAppointmentService() {
         );
       }
       expireHolds({ patientId }, new Date());
-      return appointments.filter((a) => a.patientId === patientId);
+      const patientApts = appointments.filter(
+        (a) => a.patientId === patientId && !a.dismissedAt,
+      );
+      const supersededSlots = new Set(
+        patientApts
+          .filter(
+            (a) =>
+              a.status === "CONFIRMED" ||
+              a.status === "COMPLETED" ||
+              a.status === "PENDING_PAYMENT" ||
+              a.status === "PENDING",
+          )
+          .map((a) => a.slotId),
+      );
+      return patientApts
+        .filter((a) => !(a.status === "EXPIRED" && supersededSlots.has(a.slotId)))
+        .map((a) => ({
+          ...a,
+          slotAvailable:
+            a.status === "EXPIRED" ? !(slots.get(a.slotId)?.isBooked ?? true) : null,
+        }));
     },
 
     async cancelAppointment(patientId: string, appointmentId: string) {
@@ -364,6 +389,44 @@ function createInMemoryAppointmentService() {
         slot.isBooked = false;
       }
 
+      return { ...existing };
+    },
+
+    async dismissAppointment(patientId: string, appointmentId: string) {
+      if (!Types.ObjectId.isValid(appointmentId)) {
+        throw new AppError("Invalid appointment ID", 400);
+      }
+      const existing = appointments.find((a) => a.id === appointmentId);
+      if (!existing) {
+        throw new AppError("Appointment not found", 404, "APPOINTMENT_NOT_FOUND");
+      }
+      if (existing.patientId !== patientId) {
+        throw new AppError(
+          "Forbidden: you do not have permission to dismiss this appointment",
+          403,
+          "FORBIDDEN_OWNER",
+        );
+      }
+      if (existing.status === "CONFIRMED") {
+        throw new AppError(
+          "Confirmed appointments cannot be dismissed",
+          409,
+          "CONFIRMED_APPOINTMENT_CANNOT_BE_DISMISSED",
+        );
+      }
+      const now = new Date();
+      if (existing.status === "PENDING_PAYMENT") {
+        if (existing.expiresAt && new Date(existing.expiresAt).getTime() <= now.getTime()) {
+          expireHolds({ slotId: existing.slotId }, now);
+        } else {
+          throw new AppError(
+            "Please cancel your active reservation before dismissing it",
+            409,
+            "ACTIVE_RESERVATION_CANNOT_BE_DISMISSED",
+          );
+        }
+      }
+      existing.dismissedAt = existing.dismissedAt ?? now.toISOString();
       return { ...existing };
     },
   };
@@ -743,5 +806,134 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
     assert.ok(statusFilter?.includes("PENDING_PAYMENT"));
     assert.equal(statusFilter?.includes("EXPIRED"), false);
     assert.equal(statusFilter?.includes("CANCELLED"), false);
+  });
+
+  it("enforces dismissal ownership/status rules, hides dismissed cards from list, and preserves DB records", async () => {
+    const tokenA = await signToken("USER", patientAId);
+    const tokenB = await signToken("USER", patientBId);
+
+    // Patient A cannot dismiss Patient B's appointment -> 403
+    const patientBExpiredId = new Types.ObjectId().toString();
+    store.appointments.push({
+      id: patientBExpiredId,
+      patientId: patientBId,
+      doctorId,
+      slotId: availableSlotId,
+      doctorName: "Dr. Ayesha Rahman",
+      doctorImage: null,
+      doctorSpecialty: "Cardiology",
+      doctorDepartment: "Cardiology",
+      patientName: "Patient Two",
+      date: "2026-12-26",
+      startTime: "10:00",
+      endTime: "10:30",
+      consultationFee: 1500,
+      mode: "ONLINE",
+      status: "EXPIRED",
+      slotAvailable: true,
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      cancelledAt: null,
+      dismissedAt: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const forbiddenDismiss = await fetch(
+      `${baseUrl}/api/v1/appointments/${patientBExpiredId}/dismiss`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${tokenA}` },
+      },
+    );
+    assert.equal(forbiddenDismiss.status, 403);
+
+    // CONFIRMED appointment cannot be dismissed -> 409
+    const confirmedAId = new Types.ObjectId().toString();
+    store.appointments.push({
+      id: confirmedAId,
+      patientId: patientAId,
+      doctorId,
+      slotId: expirySlotId,
+      doctorName: "Dr. Ayesha Rahman",
+      doctorImage: null,
+      doctorSpecialty: "Cardiology",
+      doctorDepartment: "Cardiology",
+      patientName: "Patient One",
+      date: "2026-12-27",
+      startTime: "11:00",
+      endTime: "11:30",
+      consultationFee: 1500,
+      mode: "IN_PERSON",
+      status: "CONFIRMED",
+      slotAvailable: null,
+      expiresAt: null,
+      cancelledAt: null,
+      dismissedAt: null,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const confirmedDismiss = await fetch(
+      `${baseUrl}/api/v1/appointments/${confirmedAId}/dismiss`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${tokenA}` },
+      },
+    );
+    assert.equal(confirmedDismiss.status, 409);
+
+    // Patient A can dismiss their own CANCELLED appointment; record stays in store, hidden from /my
+    const dismissCancelled = await fetch(
+      `${baseUrl}/api/v1/appointments/${patientAAppointmentId}/dismiss`,
+      {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${tokenA}` },
+      },
+    );
+    assert.equal(dismissCancelled.status, 200);
+    const dismissBody = (await dismissCancelled.json()) as {
+      data: { appointment: AppointmentDto };
+    };
+    assert.ok(dismissBody.data.appointment.dismissedAt);
+
+    // Record still exists in store (not hard-deleted)
+    assert.ok(store.appointments.some((a) => a.id === patientAAppointmentId));
+
+    // Hidden from GET /api/v1/appointments/my
+    const listAfterDismiss = await fetch(`${baseUrl}/api/v1/appointments/my`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(listAfterDismiss.status, 200);
+    const listAfterBody = (await listAfterDismiss.json()) as {
+      data: { appointments: AppointmentDto[] };
+    };
+    assert.equal(
+      listAfterBody.data.appointments.some(
+        (a) => a.id === patientAAppointmentId,
+      ),
+      false,
+    );
+    // Superseded EXPIRED appointment for expirySlotId is also hidden because confirmedAId exists for expirySlotId
+    assert.equal(
+      listAfterBody.data.appointments.some(
+        (a) => a.slotId === expirySlotId && a.status === "EXPIRED",
+      ),
+      false,
+    );
+    assert.equal(
+      listAfterBody.data.appointments.some((a) => a.id === confirmedAId),
+      true,
+    );
+    // Patient B's expired card has slotAvailable=true when availableSlotId is unbooked
+    const listB = await fetch(`${baseUrl}/api/v1/appointments/my`, {
+      headers: { Authorization: `Bearer ${tokenB}` },
+    });
+    const listBBody = (await listB.json()) as {
+      data: { appointments: AppointmentDto[] };
+    };
+    const bExpired = listBBody.data.appointments.find(
+      (a) => a.id === patientBExpiredId,
+    );
+    assert.equal(bExpired?.slotAvailable, true);
   });
 });

@@ -15,12 +15,23 @@ import { paymentService } from "./payment.service.js";
 
 export const SLOT_HOLD_DURATION_MS = 5 * 60 * 1000;
 
+export interface AppointmentDoctorEnrichment {
+  doctorName?: string;
+  doctorImage?: string | null;
+  doctorSpecialty?: string | null;
+  doctorDepartment?: string | null;
+  slotAvailable?: boolean;
+}
+
 export interface AppointmentDto {
   id: string;
   patientId: string;
   doctorId: string;
   slotId: string;
   doctorName: string;
+  doctorImage: string | null;
+  doctorSpecialty: string | null;
+  doctorDepartment: string | null;
   patientName: string;
   date: string;
   startTime: string;
@@ -28,8 +39,10 @@ export interface AppointmentDto {
   consultationFee: number;
   mode: SlotMode;
   status: AppointmentStatus;
+  slotAvailable: boolean | null;
   expiresAt: string | null;
   cancelledAt: string | null;
+  dismissedAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -38,6 +51,10 @@ export interface AppointmentService {
   bookAppointment(patientId: string, slotId: string): Promise<AppointmentDto>;
   listMyAppointments(patientId: string): Promise<AppointmentDto[]>;
   cancelAppointment(
+    patientId: string,
+    appointmentId: string,
+  ): Promise<AppointmentDto>;
+  dismissAppointment(
     patientId: string,
     appointmentId: string,
   ): Promise<AppointmentDto>;
@@ -50,13 +67,25 @@ function parseObjectId(id: string, label: string): Types.ObjectId {
   return new Types.ObjectId(id);
 }
 
-function mapAppointmentDto(appointment: AppointmentDocument): AppointmentDto {
+export function mapAppointmentDto(
+  appointment: AppointmentDocument,
+  enrichment: AppointmentDoctorEnrichment = {},
+): AppointmentDto {
+  const storedDoctorName = appointment.doctorName?.trim() ?? "";
+  const resolvedDoctorName =
+    storedDoctorName && storedDoctorName.toLowerCase() !== "doctor"
+      ? storedDoctorName
+      : (enrichment.doctorName?.trim() || storedDoctorName || "Doctor");
+
   return {
     id: appointment._id.toString(),
     patientId: appointment.patientId.toString(),
     doctorId: appointment.doctorId.toString(),
     slotId: appointment.slotId.toString(),
-    doctorName: appointment.doctorName,
+    doctorName: resolvedDoctorName,
+    doctorImage: enrichment.doctorImage ?? null,
+    doctorSpecialty: enrichment.doctorSpecialty ?? null,
+    doctorDepartment: enrichment.doctorDepartment ?? null,
     patientName: appointment.patientName,
     date: appointment.date,
     startTime: appointment.startTime,
@@ -64,11 +93,18 @@ function mapAppointmentDto(appointment: AppointmentDocument): AppointmentDto {
     consultationFee: appointment.consultationFee,
     mode: appointment.mode,
     status: appointment.status,
+    slotAvailable:
+      typeof enrichment.slotAvailable === "boolean"
+        ? enrichment.slotAvailable
+        : null,
     expiresAt: appointment.expiresAt
       ? appointment.expiresAt.toISOString()
       : null,
     cancelledAt: appointment.cancelledAt
       ? appointment.cancelledAt.toISOString()
+      : null,
+    dismissedAt: appointment.dismissedAt
+      ? appointment.dismissedAt.toISOString()
       : null,
     createdAt: appointment.createdAt.toISOString(),
     updatedAt: appointment.updatedAt.toISOString(),
@@ -88,6 +124,7 @@ export interface HoldExpirationScope {
   doctorId?: Types.ObjectId;
   patientId?: Types.ObjectId;
   slotId?: Types.ObjectId;
+  slotIds?: Types.ObjectId[];
 }
 
 export type CompletedSessionReconciler = (session: {
@@ -112,6 +149,9 @@ export async function reconcileExpiredHoldsWithStripe(
   if (scope.doctorId) filter.doctorId = scope.doctorId;
   if (scope.patientId) filter.patientId = scope.patientId;
   if (scope.slotId) filter.slotId = scope.slotId;
+  if (scope.slotIds && scope.slotIds.length > 0) {
+    filter.slotId = { $in: scope.slotIds };
+  }
 
   const staleWithCheckout = await AppointmentModel.find(filter, {
     _id: 1,
@@ -260,6 +300,9 @@ export async function expireStaleHolds(
   }
   if (scope.slotId) {
     filter.slotId = scope.slotId;
+  }
+  if (scope.slotIds && scope.slotIds.length > 0) {
+    filter.slotId = { $in: scope.slotIds };
   }
 
   const findQuery = AppointmentModel.find(filter, {
@@ -542,11 +585,113 @@ export const appointmentService: AppointmentService = {
 
     const appointments = await AppointmentModel.find({
       patientId: patientObjectId,
+      dismissedAt: null,
     })
       .sort({ createdAt: -1 })
       .lean<AppointmentDocument[]>();
 
-    return appointments.map(mapAppointmentDto);
+    if (appointments.length === 0) {
+      return [];
+    }
+
+    // Part 5: Hide old EXPIRED appointment cards when a newer active/confirmed/completed appointment exists for the same slot
+    const supersededSlotIds = new Set(
+      appointments
+        .filter(
+          (apt) =>
+            apt.status === "CONFIRMED" ||
+            apt.status === "COMPLETED" ||
+            apt.status === "PENDING_PAYMENT" ||
+            apt.status === "PENDING",
+        )
+        .map((apt) => apt.slotId.toString()),
+    );
+
+    const visibleAppointments = appointments.filter(
+      (apt) =>
+        !(apt.status === "EXPIRED" && supersededSlotIds.has(apt.slotId.toString())),
+    );
+
+    if (visibleAppointments.length === 0) {
+      return [];
+    }
+
+    const expiredSlotIds = Array.from(
+      new Set(
+        visibleAppointments
+          .filter((apt) => apt.status === "EXPIRED")
+          .map((apt) => apt.slotId.toString()),
+      ),
+    ).map((id) => new Types.ObjectId(id));
+
+    if (expiredSlotIds.length > 0) {
+      await expireStaleHolds({ slotIds: expiredSlotIds });
+    }
+
+    const uniqueDoctorIds = Array.from(
+      new Set(visibleAppointments.map((apt) => apt.doctorId.toString())),
+    ).map((id) => new Types.ObjectId(id));
+
+    const [doctors, approvedApps, expiredSlots] = await Promise.all([
+      UserModel.find(
+        { _id: { $in: uniqueDoctorIds } },
+        { name: 1, image: 1 },
+      ).lean<{ _id: Types.ObjectId; name?: string; image?: string | null }[]>(),
+      OperatorApplicationModel.find(
+        { userId: { $in: uniqueDoctorIds }, status: "APPROVED" },
+        { userId: 1, specialtyTitle: 1, department: 1 },
+      ).lean<
+        {
+          userId: Types.ObjectId;
+          specialtyTitle?: string;
+          department?: string;
+        }[]
+      >(),
+      expiredSlotIds.length > 0
+        ? SlotModel.find(
+            { _id: { $in: expiredSlotIds } },
+            { _id: 1, isBooked: 1, date: 1, startMinutes: 1 },
+          ).lean<
+            {
+              _id: Types.ObjectId;
+              isBooked: boolean;
+              date: string;
+              startMinutes: number;
+            }[]
+          >()
+        : Promise.resolve([]),
+    ]);
+
+    const doctorMap = new Map(doctors.map((d) => [d._id.toString(), d]));
+    const appMap = new Map(approvedApps.map((a) => [a.userId.toString(), a]));
+    const slotMap = new Map(expiredSlots.map((s) => [s._id.toString(), s]));
+    const dhakaNow = getCurrentDhakaDateTime();
+
+    return visibleAppointments.map((apt) => {
+      const doctor = doctorMap.get(apt.doctorId.toString());
+      const app = appMap.get(apt.doctorId.toString());
+
+      let slotAvailable: boolean | undefined;
+      if (apt.status === "EXPIRED") {
+        const slot = slotMap.get(apt.slotId.toString());
+        if (!slot || slot.isBooked) {
+          slotAvailable = false;
+        } else {
+          const isFuture =
+            slot.date > dhakaNow.date ||
+            (slot.date === dhakaNow.date && slot.startMinutes > dhakaNow.minutes);
+          slotAvailable = isFuture;
+        }
+      }
+
+      return mapAppointmentDto(apt, {
+        ...(doctor?.name ? { doctorName: doctor.name } : {}),
+        doctorImage: doctor?.image ?? null,
+        doctorSpecialty: app?.specialtyTitle ?? null,
+        doctorDepartment: app?.department ?? null,
+        ...(typeof slotAvailable === "boolean" ? { slotAvailable } : {}),
+      });
+    });
   },
 
   async cancelAppointment(
@@ -656,5 +801,70 @@ export const appointmentService: AppointmentService = {
     } finally {
       await session.endSession();
     }
+  },
+
+  async dismissAppointment(
+    patientId: string,
+    appointmentId: string,
+  ): Promise<AppointmentDto> {
+    const patientObjectId = parseObjectId(patientId, "patient ID");
+    const appointmentObjectId = parseObjectId(appointmentId, "appointment ID");
+    const now = new Date();
+
+    const existing = await AppointmentModel.findById(appointmentObjectId).lean<
+      AppointmentDocument | null
+    >();
+
+    if (!existing) {
+      throw new AppError("Appointment not found", 404, "APPOINTMENT_NOT_FOUND");
+    }
+
+    if (existing.patientId.toString() !== patientObjectId.toString()) {
+      throw new AppError(
+        "Forbidden: you do not have permission to dismiss this appointment",
+        403,
+        "FORBIDDEN_OWNER",
+      );
+    }
+
+    if (existing.status === "CONFIRMED") {
+      throw new AppError(
+        "Confirmed appointments cannot be dismissed",
+        409,
+        "CONFIRMED_APPOINTMENT_CANNOT_BE_DISMISSED",
+      );
+    }
+
+    if (existing.status === "PENDING_PAYMENT") {
+      if (existing.expiresAt && existing.expiresAt <= now) {
+        await expireStaleHolds({ slotId: existing.slotId }, now);
+      } else {
+        throw new AppError(
+          "Please cancel your active reservation before dismissing it",
+          409,
+          "ACTIVE_RESERVATION_CANNOT_BE_DISMISSED",
+        );
+      }
+    }
+
+    const updated = await AppointmentModel.findOneAndUpdate(
+      {
+        _id: appointmentObjectId,
+        patientId: patientObjectId,
+        status: { $ne: "CONFIRMED" },
+      },
+      {
+        $set: {
+          dismissedAt: existing.dismissedAt ?? now,
+        },
+      },
+      { returnDocument: "after" },
+    ).lean<AppointmentDocument | null>();
+
+    if (!updated) {
+      throw new AppError("Failed to dismiss appointment", 409);
+    }
+
+    return mapAppointmentDto(updated);
   },
 };

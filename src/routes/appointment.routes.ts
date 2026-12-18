@@ -32,6 +32,7 @@ export function createAppointmentRoutes(
   );
   router.get("/my", controller.listMyAppointments);
   router.patch("/:appointmentId/cancel", controller.cancelAppointment);
+  router.patch("/:appointmentId/dismiss", controller.dismissAppointment);
 
   return router;
 }

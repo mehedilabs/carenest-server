@@ -36,6 +36,7 @@ export interface PaymentDocument {
   transactionRef?: string | null;
   paidAt?: Date | null;
   refundedAt?: Date | null;
+  dismissedAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -79,6 +80,7 @@ const paymentSchema = new Schema<PaymentDocument>(
     transactionRef: { type: String, default: null },
     paidAt: { type: Date, default: null },
     refundedAt: { type: Date, default: null },
+    dismissedAt: { type: Date, default: null },
   },
   {
     collection: "payments",
@@ -93,6 +95,13 @@ paymentSchema.index(
   {
     unique: true,
     partialFilterExpression: { status: "PAID" },
+  },
+);
+paymentSchema.index(
+  { appointmentId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { status: "PENDING" },
   },
 );
 
