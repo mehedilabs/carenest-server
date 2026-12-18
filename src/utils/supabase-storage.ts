@@ -36,11 +36,13 @@ export interface MedicalReportStorage {
     originalName: string;
     mimeType: MedicalReportMimeType;
     uploadedBy: string;
+    folderPrefix?: string;
   }): Promise<StoredMedicalReportFile>;
   createSignedUrl(
     storagePath: string,
     expiresInSeconds?: number,
   ): Promise<string>;
+  deleteFile?(storagePath: string): Promise<void>;
 }
 
 export function isAcceptedMedicalReportMimeType(
@@ -124,11 +126,12 @@ function getSupabaseAdminClient(): SupabaseClient {
 }
 
 export const supabaseMedicalReportStorage: MedicalReportStorage = {
-  async uploadFile({ buffer, originalName, mimeType, uploadedBy }) {
+  async uploadFile({ buffer, originalName, mimeType, uploadedBy, folderPrefix }) {
     const supabase = getSupabaseAdminClient();
     const safeName = sanitizeReportFilename(originalName);
     const fileId = crypto.randomUUID();
-    const storagePath = `patients/${uploadedBy}/${fileId}-${safeName}`;
+    const prefix = folderPrefix?.replace(/^\/+|\/+$/g, "") || `patients/${uploadedBy}`;
+    const storagePath = `${prefix}/${fileId}-${safeName}`;
     const uploadedAt = new Date().toISOString();
 
     const { error } = await supabase.storage
@@ -175,5 +178,23 @@ export const supabaseMedicalReportStorage: MedicalReportStorage = {
     }
 
     return data.signedUrl;
+  },
+
+  async deleteFile(storagePath: string): Promise<void> {
+    if (!storagePath.trim()) {
+      return;
+    }
+    const supabase = getSupabaseAdminClient();
+    const { error } = await supabase.storage
+      .from(MEDICAL_REPORT_BUCKET_NAME)
+      .remove([storagePath]);
+
+    if (error) {
+      throw new AppError(
+        `Failed to delete medical report: ${error.message}`,
+        502,
+        "STORAGE_DELETE_FAILED",
+      );
+    }
   },
 };

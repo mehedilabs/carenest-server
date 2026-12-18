@@ -2,6 +2,10 @@
 import { Router } from "express";
 import adminRoutes from "./admin.routes.js";
 import appointmentRoutes from "./appointment.routes.js";
+import {
+  createConsultationNoteRoutes,
+  createPrescriptionRoutes,
+} from "./clinical-records.routes.js";
 import doctorRoutes from "./doctor.routes.js";
 import paymentRoutes from "./payment.routes.js";
 import slotRoutes from "./slot.routes.js";
@@ -16,6 +20,8 @@ router.get("/health", (_req, res) => {
 
 router.use("/admin", adminRoutes);
 router.use("/appointments", appointmentRoutes);
+router.use("/prescriptions", createPrescriptionRoutes());
+router.use("/consultation-notes", createConsultationNoteRoutes());
 router.use("/doctors", doctorRoutes);
 router.use("/payments", paymentRoutes);
 router.use("/slots", slotRoutes);

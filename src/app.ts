@@ -31,6 +31,8 @@ app.use((req, res, next) => {
   const contentType = req.headers["content-type"] ?? "";
   if (
     req.path === "/api/v1/appointments/medical-reports" ||
+    req.path === "/api/v1/prescriptions/upload" ||
+    req.path === "/api/v1/consultation-notes/upload" ||
     req.path === "/api/v1/payments/webhook" ||
     req.path.startsWith("/api/v1/webhooks") ||
     contentType.toLowerCase().startsWith("multipart/form-data")
