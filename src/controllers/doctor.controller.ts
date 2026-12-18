@@ -106,5 +106,22 @@ export function createDoctorController(service: DoctorService) {
         next(error);
       }
     },
+
+    listDoctorAvailableSlots: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const doctorId = String(req.params.doctorId ?? "");
+        const slots = await service.listAvailableSlots(doctorId);
+
+        sendSuccess(res, "Available doctor slots retrieved successfully", {
+          slots,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
   };
 }

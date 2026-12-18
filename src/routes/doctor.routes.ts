@@ -7,6 +7,7 @@ export function createDoctorRoutes(service: DoctorService = doctorService) {
   const controller = createDoctorController(service);
 
   router.get("/", controller.listApprovedDoctors);
+  router.get("/:doctorId/slots", controller.listDoctorAvailableSlots);
 
   return router;
 }

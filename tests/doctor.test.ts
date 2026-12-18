@@ -8,11 +8,16 @@ import notFound from "../src/middlewares/not-found.js";
 import type { OperatorApplicationStatus } from "../src/models/operator-application.model.js";
 import { createDoctorRoutes } from "../src/routes/doctor.routes.js";
 import {
+  buildPublicDoctorSlots,
   buildPublicDoctors,
+  getCurrentDhakaDateTime,
   type DoctorQueryOptions,
   type PaginationMeta,
   type PublicDoctorDto,
+  type PublicSlotDto,
 } from "../src/services/doctor.service.js";
+import type { SlotMode } from "../src/models/slot.model.js";
+import { AppError } from "../src/utils/app-error.js";
 import type { UserRole } from "../src/types/auth.js";
 
 let server: http.Server;
@@ -182,6 +187,18 @@ function getMixedFixture() {
   return { applications, users };
 }
 
+function getFutureDate(daysAhead: number): string {
+  const date = new Date();
+  date.setUTCDate(date.getUTCDate() + daysAhead);
+  return date.toISOString().slice(0, 10);
+}
+
+function getPastDate(daysAgo: number): string {
+  const date = new Date();
+  date.setUTCDate(date.getUTCDate() - daysAgo);
+  return date.toISOString().slice(0, 10);
+}
+
 before(async () => {
   const app = express();
   app.use(
@@ -194,6 +211,91 @@ before(async () => {
 
         const { applications, users } = getMixedFixture();
         return buildPublicDoctors(applications, users, query);
+      },
+
+      async listAvailableSlots(doctorId: string) {
+        if (!Types.ObjectId.isValid(doctorId)) {
+          throw new AppError("Invalid doctor ID", 400);
+        }
+
+        const { applications, users } = getMixedFixture();
+        const user =
+          users.find((u) => u._id.toString() === doctorId) ?? null;
+        const application =
+          applications.find((a) => a.userId.toString() === doctorId) ?? null;
+
+        const slots =
+          currentScenario === "empty"
+            ? []
+            : [
+                {
+                  _id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6d101"),
+                  doctorId: approvedCardioDhakaId,
+                  doctorName: "Dr. Nusrat Jahan",
+                  clinicAffiliation: "CareNest Heart Center",
+                  date: getFutureDate(6),
+                  startTime: "14:00",
+                  endTime: "14:30",
+                  startMinutes: 840,
+                  consultationFee: 1200,
+                  mode: "IN_PERSON" as SlotMode,
+                  isBooked: false,
+                },
+                {
+                  _id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6d102"),
+                  doctorId: approvedCardioDhakaId,
+                  doctorName: "Dr. Nusrat Jahan",
+                  clinicAffiliation: "CareNest Heart Center",
+                  date: getFutureDate(5),
+                  startTime: "10:00",
+                  endTime: "10:30",
+                  startMinutes: 600,
+                  consultationFee: 1200,
+                  mode: "ONLINE" as SlotMode,
+                  isBooked: false,
+                },
+                {
+                  _id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6d103"),
+                  doctorId: approvedCardioDhakaId,
+                  doctorName: "Dr. Nusrat Jahan",
+                  clinicAffiliation: "CareNest Heart Center",
+                  date: getFutureDate(5),
+                  startTime: "11:00",
+                  endTime: "11:30",
+                  startMinutes: 660,
+                  consultationFee: 1200,
+                  mode: "ONLINE" as SlotMode,
+                  isBooked: true,
+                },
+                {
+                  _id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6d104"),
+                  doctorId: approvedCardioDhakaId,
+                  doctorName: "Dr. Nusrat Jahan",
+                  clinicAffiliation: "CareNest Heart Center",
+                  date: getPastDate(2),
+                  startTime: "09:00",
+                  endTime: "09:30",
+                  startMinutes: 540,
+                  consultationFee: 1200,
+                  mode: "ONLINE" as SlotMode,
+                  isBooked: false,
+                },
+                {
+                  _id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6d105"),
+                  doctorId: unverifiedApprovedId,
+                  doctorName: "Dr. Unverified",
+                  clinicAffiliation: "Children Clinic",
+                  date: getFutureDate(5),
+                  startTime: "10:00",
+                  endTime: "10:30",
+                  startMinutes: 600,
+                  consultationFee: 800,
+                  mode: "ONLINE" as SlotMode,
+                  isBooked: false,
+                },
+              ];
+
+        return buildPublicDoctorSlots(slots, user, application);
       },
     }),
   );
@@ -401,5 +503,149 @@ describe("Public GET /api/v1/doctors endpoint", () => {
       total: 0,
       totalPages: 0,
     });
+  });
+
+  it("returns sorted unbooked future slots for an approved verified doctor and excludes booked/past slots", async () => {
+    currentScenario = "mixed";
+    const res = await fetch(
+      `${baseUrl}/api/v1/doctors/${approvedCardioDhakaId.toString()}/slots`,
+    );
+    assert.equal(res.status, 200);
+
+    const body = (await res.json()) as {
+      success: boolean;
+      data: { slots: PublicSlotDto[] };
+    };
+    assert.equal(body.success, true);
+    assert.equal(body.data.slots.length, 2);
+
+    // Sorted ascending by date and startTime
+    assert.equal(body.data.slots[0]?.id, "6761b1e1f1a2b3c4d5e6d102");
+    assert.equal(body.data.slots[1]?.id, "6761b1e1f1a2b3c4d5e6d101");
+    assert.equal(body.data.slots[0]?.doctorName, "Dr. Nusrat Jahan");
+    assert.equal(body.data.slots[0]?.clinicAffiliation, "CareNest Heart Center");
+    assert.equal("isBooked" in (body.data.slots[0] as unknown as Record<string, unknown>), false);
+  });
+
+  it("returns empty slots for unapproved/unverified doctors or empty results, and 400 for invalid doctorId", async () => {
+    currentScenario = "mixed";
+
+    const unverifiedRes = await fetch(
+      `${baseUrl}/api/v1/doctors/${unverifiedApprovedId.toString()}/slots`,
+    );
+    assert.equal(unverifiedRes.status, 200);
+    const unverifiedBody = (await unverifiedRes.json()) as {
+      data: { slots: PublicSlotDto[] };
+    };
+    assert.deepEqual(unverifiedBody.data.slots, []);
+
+    const pendingRes = await fetch(
+      `${baseUrl}/api/v1/doctors/${pendingDoctorId.toString()}/slots`,
+    );
+    assert.equal(pendingRes.status, 200);
+    const pendingBody = (await pendingRes.json()) as {
+      data: { slots: PublicSlotDto[] };
+    };
+    assert.deepEqual(pendingBody.data.slots, []);
+
+    const invalidRes = await fetch(
+      `${baseUrl}/api/v1/doctors/not-a-valid-id/slots`,
+    );
+    assert.equal(invalidRes.status, 400);
+
+    currentScenario = "empty";
+    const emptyRes = await fetch(
+      `${baseUrl}/api/v1/doctors/${approvedCardioDhakaId.toString()}/slots`,
+    );
+    assert.equal(emptyRes.status, 200);
+    const emptyBody = (await emptyRes.json()) as {
+      data: { slots: PublicSlotDto[] };
+    };
+    assert.deepEqual(emptyBody.data.slots, []);
+  });
+
+  it("excludes already-passed slots today and includes future slots today and on future dates using Asia/Dhaka time", () => {
+    const { applications, users } = getMixedFixture();
+    const doctor = users.find(
+      (u) => u._id.toString() === approvedCardioDhakaId.toString(),
+    )!;
+    const application = applications.find(
+      (a) => a.userId.toString() === approvedCardioDhakaId.toString(),
+    )!;
+
+    // 2026-12-18T06:00:00Z == 2026-12-18 12:00 (720 minutes) in Asia/Dhaka (UTC+6)
+    const dhakaNoon = getCurrentDhakaDateTime(
+      new Date("2026-12-18T06:00:00.000Z"),
+    );
+    assert.deepEqual(dhakaNoon, { date: "2026-12-18", minutes: 720 });
+
+    const todayPassedId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6e101");
+    const todayExactId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6e102");
+    const todayFutureId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6e103");
+    const tomorrowSlotId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6e104");
+
+    const result = buildPublicDoctorSlots(
+      [
+        {
+          _id: todayPassedId,
+          doctorId: approvedCardioDhakaId,
+          doctorName: doctor.name,
+          clinicAffiliation: application.clinicAffiliation,
+          date: "2026-12-18",
+          startTime: "11:30",
+          endTime: "12:00",
+          startMinutes: 690,
+          consultationFee: 1200,
+          mode: "ONLINE",
+          isBooked: false,
+        },
+        {
+          _id: todayExactId,
+          doctorId: approvedCardioDhakaId,
+          doctorName: doctor.name,
+          clinicAffiliation: application.clinicAffiliation,
+          date: "2026-12-18",
+          startTime: "12:00",
+          endTime: "12:30",
+          startMinutes: 720,
+          consultationFee: 1200,
+          mode: "ONLINE",
+          isBooked: false,
+        },
+        {
+          _id: todayFutureId,
+          doctorId: approvedCardioDhakaId,
+          doctorName: doctor.name,
+          clinicAffiliation: application.clinicAffiliation,
+          date: "2026-12-18",
+          startTime: "14:00",
+          endTime: "14:30",
+          startMinutes: 840,
+          consultationFee: 1200,
+          mode: "ONLINE",
+          isBooked: false,
+        },
+        {
+          _id: tomorrowSlotId,
+          doctorId: approvedCardioDhakaId,
+          doctorName: doctor.name,
+          clinicAffiliation: application.clinicAffiliation,
+          date: "2026-12-19",
+          startTime: "08:00",
+          endTime: "08:30",
+          startMinutes: 480,
+          consultationFee: 1200,
+          mode: "IN_PERSON",
+          isBooked: false,
+        },
+      ],
+      doctor,
+      application,
+      dhakaNoon,
+    );
+
+    assert.equal(result.length, 2);
+    assert.equal(result[0]?.id, todayFutureId.toString());
+    assert.equal(result[1]?.id, tomorrowSlotId.toString());
   });
 });

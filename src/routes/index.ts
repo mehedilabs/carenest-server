@@ -1,6 +1,7 @@
 
 import { Router } from "express";
 import adminRoutes from "./admin.routes.js";
+import appointmentRoutes from "./appointment.routes.js";
 import doctorRoutes from "./doctor.routes.js";
 import slotRoutes from "./slot.routes.js";
 import { sendSuccess } from "../utils/api-response.js";
@@ -13,6 +14,7 @@ router.get("/health", (_req, res) => {
 });
 
 router.use("/admin", adminRoutes);
+router.use("/appointments", appointmentRoutes);
 router.use("/doctors", doctorRoutes);
 router.use("/slots", slotRoutes);
 

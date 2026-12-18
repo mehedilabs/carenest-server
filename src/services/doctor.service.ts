@@ -1,9 +1,47 @@
-import type { PipelineStage } from "mongoose";
+import { Types, type PipelineStage } from "mongoose";
 import {
   OperatorApplicationModel,
   type OperatorApplicationDocument,
 } from "../models/operator-application.model.js";
-import type { UserDocument } from "../models/user.model.js";
+import {
+  SlotModel,
+  type SlotDocument,
+  type SlotMode,
+} from "../models/slot.model.js";
+import { UserModel, type UserDocument } from "../models/user.model.js";
+import { AppError } from "../utils/app-error.js";
+
+const DHAKA_TIMEZONE = "Asia/Dhaka";
+
+export interface DhakaDateTime {
+  date: string;
+  minutes: number;
+}
+
+export function getCurrentDhakaDateTime(now: Date = new Date()): DhakaDateTime {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: DHAKA_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+
+  const lookup = Object.fromEntries(
+    parts.map((part) => [part.type, part.value]),
+  );
+
+  const date = `${lookup.year}-${lookup.month}-${lookup.day}`;
+  const hours = Number(lookup.hour);
+  const mins = Number(lookup.minute);
+
+  return {
+    date,
+    minutes: hours * 60 + mins,
+  };
+}
 
 export const DEFAULT_DOCTOR_PAGE = 1;
 export const DEFAULT_DOCTOR_LIMIT = 12;
@@ -41,10 +79,82 @@ export interface PaginatedDoctorsResult {
   pagination: PaginationMeta;
 }
 
+export interface PublicSlotDto {
+  id: string;
+  doctorId: string;
+  doctorName: string;
+  clinicAffiliation: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  consultationFee: number;
+  mode: SlotMode;
+}
+
 export interface DoctorService {
   listApprovedDoctors(
     query?: DoctorQueryOptions,
   ): Promise<PaginatedDoctorsResult>;
+  listAvailableSlots(doctorId: string): Promise<PublicSlotDto[]>;
+}
+
+export function buildPublicDoctorSlots(
+  slots: Pick<
+    SlotDocument,
+    | "_id"
+    | "doctorId"
+    | "doctorName"
+    | "clinicAffiliation"
+    | "date"
+    | "startTime"
+    | "endTime"
+    | "startMinutes"
+    | "consultationFee"
+    | "mode"
+    | "isBooked"
+  >[],
+  doctor: Pick<UserDocument, "_id" | "name" | "role" | "operatorVerified"> | null,
+  application: Pick<
+    OperatorApplicationDocument,
+    "userId" | "status" | "clinicAffiliation"
+  > | null,
+  referenceNow: DhakaDateTime = getCurrentDhakaDateTime(),
+): PublicSlotDto[] {
+  if (
+    !doctor ||
+    doctor.role !== "OPERATOR" ||
+    doctor.operatorVerified !== true ||
+    !application ||
+    application.status !== "APPROVED"
+  ) {
+    return [];
+  }
+
+  return slots
+    .filter(
+      (slot) =>
+        slot.doctorId.toString() === doctor._id.toString() &&
+        !slot.isBooked &&
+        (slot.date > referenceNow.date ||
+          (slot.date === referenceNow.date &&
+            slot.startMinutes > referenceNow.minutes)),
+    )
+    .sort((a, b) =>
+      a.date !== b.date
+        ? a.date.localeCompare(b.date)
+        : a.startMinutes - b.startMinutes,
+    )
+    .map((slot) => ({
+      id: slot._id.toString(),
+      doctorId: doctor._id.toString(),
+      doctorName: doctor.name,
+      clinicAffiliation: application.clinicAffiliation,
+      date: slot.date,
+      startTime: slot.startTime,
+      endTime: slot.endTime,
+      consultationFee: slot.consultationFee,
+      mode: slot.mode,
+    }));
 }
 
 function escapeRegex(value: string): string {
@@ -261,5 +371,56 @@ export const doctorService: DoctorService = {
         totalPages,
       },
     };
+  },
+
+  async listAvailableSlots(doctorId: string): Promise<PublicSlotDto[]> {
+    if (!Types.ObjectId.isValid(doctorId)) {
+      throw new AppError("Invalid doctor ID", 400);
+    }
+
+    const doctorObjectId = new Types.ObjectId(doctorId);
+
+    const [doctor, application] = await Promise.all([
+      UserModel.findOne(
+        { _id: doctorObjectId, role: "OPERATOR", operatorVerified: true },
+        { name: 1, role: 1, operatorVerified: 1 },
+      ).lean<UserDocument | null>(),
+      OperatorApplicationModel.findOne(
+        { userId: doctorObjectId, status: "APPROVED" },
+        { userId: 1, status: 1, clinicAffiliation: 1 },
+      ).lean<OperatorApplicationDocument | null>(),
+    ]);
+
+    if (!doctor || !application) {
+      return [];
+    }
+
+    const dhakaNow = getCurrentDhakaDateTime();
+    const slots = await SlotModel.find(
+      {
+        doctorId: doctorObjectId,
+        isBooked: false,
+        $or: [
+          { date: { $gt: dhakaNow.date } },
+          { date: dhakaNow.date, startMinutes: { $gt: dhakaNow.minutes } },
+        ],
+      },
+      {
+        doctorId: 1,
+        doctorName: 1,
+        clinicAffiliation: 1,
+        date: 1,
+        startTime: 1,
+        endTime: 1,
+        startMinutes: 1,
+        consultationFee: 1,
+        mode: 1,
+        isBooked: 1,
+      },
+    )
+      .sort({ date: 1, startMinutes: 1 })
+      .lean<SlotDocument[]>();
+
+    return buildPublicDoctorSlots(slots, doctor, application, dhakaNow);
   },
 };
