@@ -5,10 +5,13 @@ import {
   type AppointmentStatus,
 } from "../models/appointment.model.js";
 import { OperatorApplicationModel } from "../models/operator-application.model.js";
+import { PaymentModel } from "../models/payment.model.js";
 import { SlotModel, type SlotDocument, type SlotMode } from "../models/slot.model.js";
 import { UserModel } from "../models/user.model.js";
 import { AppError } from "../utils/app-error.js";
+import { stripeGateway, type StripeGateway } from "../utils/stripe.js";
 import { getCurrentDhakaDateTime } from "./doctor.service.js";
+import { paymentService } from "./payment.service.js";
 
 export const SLOT_HOLD_DURATION_MS = 5 * 60 * 1000;
 
@@ -87,11 +90,164 @@ export interface HoldExpirationScope {
   slotId?: Types.ObjectId;
 }
 
+export type CompletedSessionReconciler = (session: {
+  id: string;
+  paymentStatus: string | null;
+  paymentIntentId: string | null;
+  metadata: Record<string, string>;
+}) => Promise<void>;
+
+export async function reconcileExpiredHoldsWithStripe(
+  scope: HoldExpirationScope = {},
+  now: Date = new Date(),
+  gateway: StripeGateway = stripeGateway,
+  onCompletedSession: CompletedSessionReconciler = (session) =>
+    paymentService.reconcileCompletedSession(session),
+): Promise<number> {
+  const filter: Record<string, unknown> = {
+    status: "PENDING_PAYMENT",
+    expiresAt: { $lte: now },
+    stripeCheckoutSessionId: { $ne: null },
+  };
+  if (scope.doctorId) filter.doctorId = scope.doctorId;
+  if (scope.patientId) filter.patientId = scope.patientId;
+  if (scope.slotId) filter.slotId = scope.slotId;
+
+  const staleWithCheckout = await AppointmentModel.find(filter, {
+    _id: 1,
+    slotId: 1,
+    stripeCheckoutSessionId: 1,
+  }).lean<
+    {
+      _id: Types.ObjectId;
+      slotId: Types.ObjectId;
+      stripeCheckoutSessionId: string;
+    }[]
+  >();
+
+  let expiredCount = 0;
+
+  for (const hold of staleWithCheckout) {
+    const pendingPayment = await PaymentModel.findOne(
+      {
+        appointmentId: hold._id,
+        stripeCheckoutSessionId: hold.stripeCheckoutSessionId,
+        status: "PENDING",
+      },
+      { _id: 1 },
+    ).lean<{ _id: Types.ObjectId } | null>();
+
+    if (!pendingPayment) {
+      continue;
+    }
+
+    // Call Stripe outside any MongoDB transaction
+    let sessionStatus: string | null = null;
+    try {
+      const expiredSession = await gateway.expireCheckoutSession(
+        hold.stripeCheckoutSessionId,
+      );
+      sessionStatus = expiredSession.status;
+    } catch (error) {
+      const message = error instanceof Error ? error.message.toLowerCase() : "";
+      if (message.includes("already expired")) {
+        sessionStatus = "expired";
+      } else {
+        // Retrieve actual Stripe session status to distinguish completed payment from transient failure
+        try {
+          const retrieved = await gateway.retrieveCheckoutSession(
+            hold.stripeCheckoutSessionId,
+          );
+          if (retrieved.status === "expired") {
+            sessionStatus = "expired";
+          } else if (
+            retrieved.status === "complete" &&
+            retrieved.paymentStatus === "paid"
+          ) {
+            await onCompletedSession({
+              id: retrieved.id,
+              paymentStatus: retrieved.paymentStatus,
+              paymentIntentId: retrieved.paymentIntentId,
+              metadata: retrieved.metadata,
+            });
+            continue;
+          } else {
+            // Still open or uncertain -> keep slot protected
+            continue;
+          }
+        } catch {
+          // Keep the hold & slot locked until Stripe confirms expiry or payment
+          continue;
+        }
+      }
+    }
+
+    if (sessionStatus !== "expired") {
+      continue;
+    }
+
+    const txSession = await mongoose.startSession();
+    try {
+      await txSession.withTransaction(async () => {
+        await PaymentModel.updateOne(
+          { _id: pendingPayment._id, status: "PENDING" },
+          { $set: { status: "EXPIRED" } },
+          { session: txSession },
+        );
+
+        const expiredApp = await AppointmentModel.findOneAndUpdate(
+          {
+            _id: hold._id,
+            status: "PENDING_PAYMENT",
+            expiresAt: { $lte: now },
+          },
+          { $set: { status: "EXPIRED" } },
+          { returnDocument: "after", session: txSession },
+        ).lean<AppointmentDocument | null>();
+
+        if (!expiredApp) {
+          return;
+        }
+
+        const otherActive = await AppointmentModel.findOne(
+          {
+            slotId: hold.slotId,
+            status: {
+              $in: ["PENDING_PAYMENT", "PENDING", "CONFIRMED", "COMPLETED"],
+            },
+          },
+          { _id: 1 },
+        )
+          .session(txSession)
+          .lean<{ _id: Types.ObjectId } | null>();
+
+        if (!otherActive) {
+          await SlotModel.updateOne(
+            { _id: hold.slotId, isBooked: true },
+            { $set: { isBooked: false } },
+            { session: txSession },
+          );
+        }
+
+        expiredCount += 1;
+      });
+    } finally {
+      await txSession.endSession();
+    }
+  }
+
+  return expiredCount;
+}
+
 export async function expireStaleHolds(
   scope: HoldExpirationScope = {},
   now: Date = new Date(),
   session?: mongoose.ClientSession,
 ): Promise<number> {
+  if (!session) {
+    await reconcileExpiredHoldsWithStripe(scope, now);
+  }
+
   const filter: Record<string, unknown> = {
     status: "PENDING_PAYMENT",
     expiresAt: { $lte: now },
@@ -106,12 +262,20 @@ export async function expireStaleHolds(
     filter.slotId = scope.slotId;
   }
 
-  const findQuery = AppointmentModel.find(filter, { _id: 1, slotId: 1 });
+  const findQuery = AppointmentModel.find(filter, {
+    _id: 1,
+    slotId: 1,
+    stripeCheckoutSessionId: 1,
+  });
   if (session) {
     findQuery.session(session);
   }
   const staleHolds = await findQuery.lean<
-    { _id: Types.ObjectId; slotId: Types.ObjectId }[]
+    {
+      _id: Types.ObjectId;
+      slotId: Types.ObjectId;
+      stripeCheckoutSessionId?: string | null;
+    }[]
   >();
 
   if (staleHolds.length === 0) {
@@ -119,9 +283,31 @@ export async function expireStaleHolds(
   }
 
   const releaseHold = async (
-    hold: { _id: Types.ObjectId; slotId: Types.ObjectId },
+    hold: {
+      _id: Types.ObjectId;
+      slotId: Types.ObjectId;
+      stripeCheckoutSessionId?: string | null;
+    },
     activeSession: mongoose.ClientSession,
   ): Promise<boolean> => {
+    if (hold.stripeCheckoutSessionId) {
+      const openPayment = await PaymentModel.findOne(
+        {
+          appointmentId: hold._id,
+          stripeCheckoutSessionId: hold.stripeCheckoutSessionId,
+          status: "PENDING",
+        },
+        { _id: 1 },
+      )
+        .session(activeSession)
+        .lean<{ _id: Types.ObjectId } | null>();
+
+      // Never release a slot while an open Stripe Checkout Session exists
+      if (openPayment) {
+        return false;
+      }
+    }
+
     const expiredApp = await AppointmentModel.findOneAndUpdate(
       {
         _id: hold._id,
@@ -193,6 +379,9 @@ export const appointmentService: AppointmentService = {
   ): Promise<AppointmentDto> {
     const patientObjectId = parseObjectId(patientId, "patient ID");
     const slotObjectId = parseObjectId(slotId, "slot ID");
+
+    // Reconcile any stale Stripe Checkout hold outside the MongoDB transaction
+    await reconcileExpiredHoldsWithStripe({ slotId: slotObjectId }, new Date());
 
     const session = await mongoose.startSession();
     try {

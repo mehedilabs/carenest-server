@@ -3,6 +3,7 @@ import { CLIENT_URL } from "./config/env.js";
 import express from "express";
 import cors from "cors";
 import apiRoutes from "./routes/index.js";
+import webhookRoutes from "./routes/webhook.routes.js";
 import notFound from "./middlewares/not-found.js";
 import errorHandler from "./middlewares/error-handler.js";
 import { sendSuccess } from "./utils/api-response.js";
@@ -17,6 +18,10 @@ app.use(
     credentials: false,
   }),
 );
+
+// Mount Stripe webhook before express.json() so raw request body is preserved for signature verification
+app.use("/api/v1/webhooks", webhookRoutes);
+
 app.use(express.json());
 
 // Welcome Route

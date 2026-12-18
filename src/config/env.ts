@@ -18,3 +18,16 @@ export const JWT_ISSUER =
 
 export const JWT_AUDIENCE =
   process.env.JWT_AUDIENCE?.trim().replace(/\/+$/, "") || BETTER_AUTH_URL;
+
+export const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY?.trim() || "";
+export const STRIPE_WEBHOOK_SECRET =
+  process.env.STRIPE_WEBHOOK_SECRET?.trim() || "";
+export const STRIPE_CURRENCY = (
+  process.env.STRIPE_CURRENCY?.trim() || "bdt"
+).toLowerCase();
+export const STRIPE_SUCCESS_URL =
+  process.env.STRIPE_SUCCESS_URL?.trim() ||
+  `${CLIENT_URL}/dashboard/patient?payment=success`;
+export const STRIPE_CANCEL_URL =
+  process.env.STRIPE_CANCEL_URL?.trim() ||
+  `${CLIENT_URL}/dashboard/patient?payment=cancelled`;
