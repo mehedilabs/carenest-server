@@ -418,7 +418,7 @@ export const slotService: SlotService = {
       const activeAppointment = await db
         .collection("appointments")
         .findOne(
-          { slotId: slotObjectId, status: { $ne: "CANCELLED" } },
+          { slotId: slotObjectId, status: { $nin: ["CANCELLED", "EXPIRED"] } },
           { projection: { _id: 1 } },
         );
       if (activeAppointment) {

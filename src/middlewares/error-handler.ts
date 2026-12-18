@@ -10,7 +10,7 @@ const errorHandler = (
   _next: NextFunction,
 ): void => {
   if (error instanceof AppError) {
-    sendError(res, error.message, error.statusCode);
+    sendError(res, error.message, error.statusCode, undefined, error.code);
     return;
   }
 

@@ -10,6 +10,7 @@ import {
 } from "../models/slot.model.js";
 import { UserModel, type UserDocument } from "../models/user.model.js";
 import { AppError } from "../utils/app-error.js";
+import { expireStaleHolds } from "./appointment.service.js";
 
 const DHAKA_TIMEZONE = "Asia/Dhaka";
 
@@ -396,6 +397,8 @@ export const doctorService: DoctorService = {
     }
 
     const dhakaNow = getCurrentDhakaDateTime();
+    await expireStaleHolds({ doctorId: doctorObjectId });
+
     const slots = await SlotModel.find(
       {
         doctorId: doctorObjectId,

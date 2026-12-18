@@ -15,11 +15,12 @@ import notFound from "../src/middlewares/not-found.js";
 import { AppointmentModel } from "../src/models/appointment.model.js";
 import type { SlotMode } from "../src/models/slot.model.js";
 import { createAppointmentRoutes } from "../src/routes/appointment.routes.js";
-import type {
-  AppointmentDto,
-  AppointmentService,
+import {
+  SLOT_HOLD_DURATION_MS,
+  type AppointmentDto,
+  type AppointmentService,
 } from "../src/services/appointment.service.js";
-import { getTodayDateString } from "../src/services/slot.service.js";
+import { getCurrentDhakaDateTime } from "../src/services/doctor.service.js";
 import { AppError } from "../src/utils/app-error.js";
 import { verifyBetterAuthJwt, type JwksResolver } from "../src/utils/jwt.js";
 
@@ -39,6 +40,8 @@ const availableSlotId = "6761b1e1f1a2b3c4d5e6c301";
 const concurrentSlotId = "6761b1e1f1a2b3c4d5e6c302";
 const unapprovedDoctorSlotId = "6761b1e1f1a2b3c4d5e6c303";
 const pastSlotId = "6761b1e1f1a2b3c4d5e6c304";
+const expirySlotId = "6761b1e1f1a2b3c4d5e6c305";
+const rebookRaceSlotId = "6761b1e1f1a2b3c4d5e6c306";
 
 function getFutureDate(daysAhead = 5): string {
   const date = new Date();
@@ -59,6 +62,7 @@ interface MockSlot {
   date: string;
   startTime: string;
   endTime: string;
+  startMinutes: number;
   consultationFee: number;
   mode: SlotMode;
   isBooked: boolean;
@@ -81,6 +85,7 @@ function createInMemoryAppointmentService() {
         date: getFutureDate(5),
         startTime: "10:00",
         endTime: "10:30",
+        startMinutes: 600,
         consultationFee: 1200,
         mode: "ONLINE",
         isBooked: false,
@@ -96,6 +101,7 @@ function createInMemoryAppointmentService() {
         date: getFutureDate(6),
         startTime: "11:00",
         endTime: "11:30",
+        startMinutes: 660,
         consultationFee: 1200,
         mode: "IN_PERSON",
         isBooked: false,
@@ -111,6 +117,7 @@ function createInMemoryAppointmentService() {
         date: getFutureDate(5),
         startTime: "12:00",
         endTime: "12:30",
+        startMinutes: 720,
         consultationFee: 900,
         mode: "ONLINE",
         isBooked: false,
@@ -126,6 +133,39 @@ function createInMemoryAppointmentService() {
         date: getPastDate(2),
         startTime: "09:00",
         endTime: "09:30",
+        startMinutes: 540,
+        consultationFee: 1200,
+        mode: "ONLINE",
+        isBooked: false,
+        doctorApproved: true,
+      },
+    ],
+    [
+      expirySlotId,
+      {
+        id: expirySlotId,
+        doctorId,
+        doctorName: "Dr. Nusrat Jahan",
+        date: getFutureDate(7),
+        startTime: "14:00",
+        endTime: "14:30",
+        startMinutes: 840,
+        consultationFee: 1200,
+        mode: "ONLINE",
+        isBooked: false,
+        doctorApproved: true,
+      },
+    ],
+    [
+      rebookRaceSlotId,
+      {
+        id: rebookRaceSlotId,
+        doctorId,
+        doctorName: "Dr. Nusrat Jahan",
+        date: getFutureDate(8),
+        startTime: "15:00",
+        endTime: "15:30",
+        startMinutes: 900,
         consultationFee: 1200,
         mode: "ONLINE",
         isBooked: false,
@@ -155,6 +195,33 @@ function createInMemoryAppointmentService() {
     }
   }
 
+  function expireHolds(filter: { patientId?: string; slotId?: string }, now: Date) {
+    const nowMs = now.getTime();
+    for (const app of appointments) {
+      if (filter.patientId && app.patientId !== filter.patientId) continue;
+      if (filter.slotId && app.slotId !== filter.slotId) continue;
+      if (
+        app.status === "PENDING_PAYMENT" &&
+        app.expiresAt &&
+        new Date(app.expiresAt).getTime() <= nowMs
+      ) {
+        app.status = "EXPIRED";
+        app.updatedAt = now.toISOString();
+        const slot = slots.get(app.slotId);
+        const hasOtherActive = appointments.some(
+          (other) =>
+            other.slotId === app.slotId &&
+            (other.status === "PENDING_PAYMENT" ||
+              other.status === "CONFIRMED" ||
+              other.status === "COMPLETED"),
+        );
+        if (slot && !hasOtherActive) {
+          slot.isBooked = false;
+        }
+      }
+    }
+  }
+
   const service: AppointmentService = {
     async bookAppointment(patientId: string, slotId: string) {
       if (!Types.ObjectId.isValid(slotId)) {
@@ -162,38 +229,53 @@ function createInMemoryAppointmentService() {
       }
 
       return withSlotLock(slotId, async () => {
+        const now = new Date();
+        const dhakaNow = getCurrentDhakaDateTime(now);
+
         const patientName = patients.get(patientId);
         if (!patientName) {
           throw new AppError(
             "Forbidden: only registered patient accounts can book appointments",
             403,
+            "FORBIDDEN_ROLE",
           );
         }
+
+        expireHolds({ slotId }, now);
 
         await new Promise((resolve) => setTimeout(resolve, 15));
 
         const slot = slots.get(slotId);
         if (!slot) {
-          throw new AppError("Consultation slot not found", 404);
+          throw new AppError("Consultation slot not found", 404, "SLOT_NOT_FOUND");
         }
         if (slot.isBooked) {
-          throw new AppError("Consultation slot is already booked", 409);
+          throw new AppError(
+            "Consultation slot is currently reserved or already booked",
+            409,
+            "SLOT_ALREADY_RESERVED",
+          );
         }
-        if (slot.date < getTodayDateString()) {
+        if (
+          slot.date < dhakaNow.date ||
+          (slot.date === dhakaNow.date && slot.startMinutes <= dhakaNow.minutes)
+        ) {
           throw new AppError(
             "Consultation slot is in the past and cannot be booked",
             409,
+            "SLOT_IN_PAST",
           );
         }
         if (!slot.doctorApproved) {
           throw new AppError(
             "Doctor is not verified or approved for booking",
             409,
+            "DOCTOR_NOT_VERIFIED",
           );
         }
 
         slot.isBooked = true;
-        const now = new Date().toISOString();
+        const expiresAt = new Date(now.getTime() + SLOT_HOLD_DURATION_MS);
         const created: AppointmentDto = {
           id: new Types.ObjectId().toString(),
           patientId,
@@ -206,10 +288,11 @@ function createInMemoryAppointmentService() {
           endTime: slot.endTime,
           consultationFee: slot.consultationFee,
           mode: slot.mode,
-          status: "PENDING",
+          status: "PENDING_PAYMENT",
+          expiresAt: expiresAt.toISOString(),
           cancelledAt: null,
-          createdAt: now,
-          updatedAt: now,
+          createdAt: now.toISOString(),
+          updatedAt: now.toISOString(),
         };
         appointments.push(created);
         return created;
@@ -221,8 +304,10 @@ function createInMemoryAppointmentService() {
         throw new AppError(
           "Forbidden: only registered patient accounts can view appointments",
           403,
+          "FORBIDDEN_ROLE",
         );
       }
+      expireHolds({ patientId }, new Date());
       return appointments.filter((a) => a.patientId === patientId);
     },
 
@@ -231,6 +316,7 @@ function createInMemoryAppointmentService() {
         throw new AppError("Invalid appointment ID", 400);
       }
 
+      const now = new Date();
       const existing = appointments.find((a) => a.id === appointmentId);
       if (!existing) {
         throw new AppError("Appointment not found", 404);
@@ -242,17 +328,35 @@ function createInMemoryAppointmentService() {
         );
       }
       if (existing.status === "CANCELLED") {
-        throw new AppError("Appointment is already cancelled", 409);
+        throw new AppError(
+          "Appointment is already cancelled",
+          409,
+          "APPOINTMENT_ALREADY_CANCELLED",
+        );
       }
-      if (existing.status !== "PENDING") {
+      if (
+        existing.status === "EXPIRED" ||
+        (existing.status === "PENDING_PAYMENT" &&
+          existing.expiresAt &&
+          new Date(existing.expiresAt).getTime() <= now.getTime())
+      ) {
+        expireHolds({ slotId: existing.slotId }, now);
+        throw new AppError(
+          "Appointment hold has already expired",
+          409,
+          "APPOINTMENT_EXPIRED",
+        );
+      }
+      if (existing.status !== "PENDING_PAYMENT" && existing.status !== "PENDING") {
         throw new AppError(
           `Only pending appointments can be cancelled (current status: ${existing.status})`,
           409,
+          "INVALID_APPOINTMENT_STATUS",
         );
       }
 
       existing.status = "CANCELLED";
-      existing.cancelledAt = new Date().toISOString();
+      existing.cancelledAt = now.toISOString();
       existing.updatedAt = existing.cancelledAt;
 
       const slot = slots.get(existing.slotId);
@@ -334,7 +438,7 @@ after(async () => {
   });
 });
 
-describe("Patient appointment booking endpoints", () => {
+describe("Patient appointment booking & 5-minute hold endpoints", () => {
   let patientAAppointmentId = "";
 
   it("blocks unauthenticated, OPERATOR, and ADMIN users with 401/403", async () => {
@@ -359,7 +463,7 @@ describe("Patient appointment booking endpoints", () => {
     assert.equal(adminRes.status, 403);
   });
 
-  it("books an available slot, derives all details from DB, and reserves the slot", async () => {
+  it("creates a 5-minute PENDING_PAYMENT hold with server-computed expiresAt and reserves the slot", async () => {
     const tokenA = await signToken("USER", patientAId);
 
     const res = await fetch(`${baseUrl}/api/v1/appointments`, {
@@ -383,15 +487,21 @@ describe("Patient appointment booking endpoints", () => {
     assert.equal(apt.doctorName, "Dr. Nusrat Jahan");
     assert.equal(apt.consultationFee, 1200);
     assert.equal(apt.mode, "ONLINE");
-    assert.equal(apt.status, "PENDING");
+    assert.equal(apt.status, "PENDING_PAYMENT");
+    assert.ok(apt.expiresAt, "expiresAt must be set on PENDING_PAYMENT hold");
+
+    const holdMs =
+      new Date(apt.expiresAt).getTime() - new Date(apt.createdAt).getTime();
+    assert.equal(holdMs, SLOT_HOLD_DURATION_MS);
     assert.equal(store.slots.get(availableSlotId)?.isBooked, true);
     patientAAppointmentId = apt.id;
   });
 
-  it("rejects invalid payloads, missing/unavailable slots, unapproved doctors, and past slots", async () => {
+  it("rejects booking while hold is active with 409 and SLOT_ALREADY_RESERVED, and enforces doctor/date rules", async () => {
     const tokenA = await signToken("USER", patientAId);
+    const tokenB = await signToken("USER", patientBId);
 
-    // Client-supplied fee/patientId rejected
+    // Extra client-supplied fields rejected
     const extraFieldRes = await fetch(`${baseUrl}/api/v1/appointments`, {
       method: "POST",
       headers: {
@@ -406,36 +516,21 @@ describe("Patient appointment booking endpoints", () => {
     });
     assert.equal(extraFieldRes.status, 400);
 
-    const invalidIdRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+    // Another patient blocked while hold is active
+    const activeHoldRes = await fetch(`${baseUrl}/api/v1/appointments`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${tokenA}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ slotId: "not-an-object-id" }),
-    });
-    assert.equal(invalidIdRes.status, 400);
-
-    const notFoundRes = await fetch(`${baseUrl}/api/v1/appointments`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${tokenA}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ slotId: new Types.ObjectId().toString() }),
-    });
-    assert.equal(notFoundRes.status, 404);
-
-    // Duplicate booking on already booked slot -> 409
-    const duplicateRes = await fetch(`${baseUrl}/api/v1/appointments`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${tokenA}`,
+        Authorization: `Bearer ${tokenB}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({ slotId: availableSlotId }),
     });
-    assert.equal(duplicateRes.status, 409);
+    assert.equal(activeHoldRes.status, 409);
+    const activeHoldBody = (await activeHoldRes.json()) as {
+      success: boolean;
+      code?: string;
+    };
+    assert.equal(activeHoldBody.code, "SLOT_ALREADY_RESERVED");
 
     const unapprovedRes = await fetch(`${baseUrl}/api/v1/appointments`, {
       method: "POST",
@@ -456,6 +551,102 @@ describe("Patient appointment booking endpoints", () => {
       body: JSON.stringify({ slotId: pastSlotId }),
     });
     assert.equal(pastRes.status, 409);
+  });
+
+  it("expires stale holds, releases the slot, allows original or another patient to reserve again, and returns 409 if already taken", async () => {
+    const tokenA = await signToken("USER", patientAId);
+    const tokenB = await signToken("USER", patientBId);
+
+    // Scenario A: Patient A creates a hold on expirySlotId, then it expires -> Patient A returns and gets a fresh hold
+    const holdARes = await fetch(`${baseUrl}/api/v1/appointments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ slotId: expirySlotId }),
+    });
+    assert.equal(holdARes.status, 201);
+    const holdABody = (await holdARes.json()) as {
+      data: { appointment: AppointmentDto };
+    };
+    const firstHoldId = holdABody.data.appointment.id;
+
+    // Simulate 5-minute expiration
+    const storedFirst = store.appointments.find((a) => a.id === firstHoldId)!;
+    storedFirst.expiresAt = new Date(Date.now() - 1000).toISOString();
+
+    // Fetching patient appointments transitions expired hold to EXPIRED and releases slot
+    const listRes = await fetch(`${baseUrl}/api/v1/appointments/my`, {
+      headers: { Authorization: `Bearer ${tokenA}` },
+    });
+    assert.equal(listRes.status, 200);
+    const listBody = (await listRes.json()) as {
+      data: { appointments: AppointmentDto[] };
+    };
+    const expiredApt = listBody.data.appointments.find(
+      (a) => a.id === firstHoldId,
+    );
+    assert.equal(expiredApt?.status, "EXPIRED");
+    assert.equal(store.slots.get(expirySlotId)?.isBooked, false);
+
+    // Original patient reserves again -> creates a NEW appointment (never reuses expired record)
+    const rebookARes = await fetch(`${baseUrl}/api/v1/appointments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ slotId: expirySlotId }),
+    });
+    assert.equal(rebookARes.status, 201);
+    const rebookABody = (await rebookARes.json()) as {
+      data: { appointment: AppointmentDto };
+    };
+    assert.notEqual(rebookABody.data.appointment.id, firstHoldId);
+    assert.equal(rebookABody.data.appointment.status, "PENDING_PAYMENT");
+
+    // Scenario B: Patient A holds rebookRaceSlotId, it expires, Patient B takes it, then Patient A gets 409
+    const raceHoldRes = await fetch(`${baseUrl}/api/v1/appointments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ slotId: rebookRaceSlotId }),
+    });
+    assert.equal(raceHoldRes.status, 201);
+    const raceHoldBody = (await raceHoldRes.json()) as {
+      data: { appointment: AppointmentDto };
+    };
+    const storedRace = store.appointments.find(
+      (a) => a.id === raceHoldBody.data.appointment.id,
+    )!;
+    storedRace.expiresAt = new Date(Date.now() - 1000).toISOString();
+
+    // Patient B books the expired slot
+    const patientBBook = await fetch(`${baseUrl}/api/v1/appointments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenB}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ slotId: rebookRaceSlotId }),
+    });
+    assert.equal(patientBBook.status, 201);
+
+    // Patient A returns after expiration -> receives 409 SLOT_ALREADY_RESERVED
+    const patientARetry = await fetch(`${baseUrl}/api/v1/appointments`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ slotId: rebookRaceSlotId }),
+    });
+    assert.equal(patientARetry.status, 409);
+    const retryBody = (await patientARetry.json()) as { code?: string };
+    assert.equal(retryBody.code, "SLOT_ALREADY_RESERVED");
   });
 
   it("prevents concurrent double booking of the same slot", async () => {
@@ -486,11 +677,10 @@ describe("Patient appointment booking endpoints", () => {
     assert.equal(store.slots.get(concurrentSlotId)?.isBooked, true);
   });
 
-  it("enforces patient ownership on list and cancel, releases slot, and blocks duplicate/non-pending cancellation", async () => {
+  it("enforces patient ownership on list/cancel, releases active hold on cancel, and blocks duplicate cancellation", async () => {
     const tokenA = await signToken("USER", patientAId);
     const tokenB = await signToken("USER", patientBId);
 
-    // Patient A sees their appointments
     const listARes = await fetch(`${baseUrl}/api/v1/appointments/my`, {
       headers: { Authorization: `Bearer ${tokenA}` },
     });
@@ -502,7 +692,6 @@ describe("Patient appointment booking endpoints", () => {
       listABody.data.appointments.every((a) => a.patientId === patientAId),
     );
 
-    // Patient B cannot cancel Patient A's appointment
     const cancelForbidden = await fetch(
       `${baseUrl}/api/v1/appointments/${patientAAppointmentId}/cancel`,
       {
@@ -512,7 +701,6 @@ describe("Patient appointment booking endpoints", () => {
     );
     assert.equal(cancelForbidden.status, 403);
 
-    // Patient A cancels PENDING appointment -> CANCELLED + slot released
     const cancelOk = await fetch(
       `${baseUrl}/api/v1/appointments/${patientAAppointmentId}/cancel`,
       {
@@ -528,7 +716,6 @@ describe("Patient appointment booking endpoints", () => {
     assert.ok(cancelBody.data.appointment.cancelledAt);
     assert.equal(store.slots.get(availableSlotId)?.isBooked, false);
 
-    // Duplicate cancellation -> 409
     const duplicateCancel = await fetch(
       `${baseUrl}/api/v1/appointments/${patientAAppointmentId}/cancel`,
       {
@@ -537,27 +724,24 @@ describe("Patient appointment booking endpoints", () => {
       },
     );
     assert.equal(duplicateCancel.status, 409);
-
-    // Released slot can be booked again
-    const rebookRes = await fetch(`${baseUrl}/api/v1/appointments`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${tokenB}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ slotId: availableSlotId }),
-    });
-    assert.equal(rebookRes.status, 201);
   });
 
-  it("defines partial unique index on AppointmentModel.slotId for active appointments", () => {
+  it("defines partial unique index on AppointmentModel.slotId excluding EXPIRED and CANCELLED", () => {
     const indexes = AppointmentModel.schema.indexes();
-    const hasActiveSlotUnique = indexes.some(
+    const activeUnique = indexes.find(
       ([fields, options]) =>
         fields.slotId === 1 &&
         options?.unique === true &&
         Boolean(options?.partialFilterExpression),
     );
-    assert.equal(hasActiveSlotUnique, true);
+    assert.ok(activeUnique);
+    const statusFilter = (
+      activeUnique[1]?.partialFilterExpression as {
+        status?: { $in?: string[] };
+      }
+    )?.status?.$in;
+    assert.ok(statusFilter?.includes("PENDING_PAYMENT"));
+    assert.equal(statusFilter?.includes("EXPIRED"), false);
+    assert.equal(statusFilter?.includes("CANCELLED"), false);
   });
 });

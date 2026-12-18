@@ -8,7 +8,9 @@ import { OperatorApplicationModel } from "../models/operator-application.model.j
 import { SlotModel, type SlotDocument, type SlotMode } from "../models/slot.model.js";
 import { UserModel } from "../models/user.model.js";
 import { AppError } from "../utils/app-error.js";
-import { getTodayDateString } from "./slot.service.js";
+import { getCurrentDhakaDateTime } from "./doctor.service.js";
+
+export const SLOT_HOLD_DURATION_MS = 5 * 60 * 1000;
 
 export interface AppointmentDto {
   id: string;
@@ -23,6 +25,7 @@ export interface AppointmentDto {
   consultationFee: number;
   mode: SlotMode;
   status: AppointmentStatus;
+  expiresAt: string | null;
   cancelledAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -58,6 +61,9 @@ function mapAppointmentDto(appointment: AppointmentDocument): AppointmentDto {
     consultationFee: appointment.consultationFee,
     mode: appointment.mode,
     status: appointment.status,
+    expiresAt: appointment.expiresAt
+      ? appointment.expiresAt.toISOString()
+      : null,
     cancelledAt: appointment.cancelledAt
       ? appointment.cancelledAt.toISOString()
       : null,
@@ -75,6 +81,111 @@ function isDuplicateKeyError(error: unknown): boolean {
   );
 }
 
+export interface HoldExpirationScope {
+  doctorId?: Types.ObjectId;
+  patientId?: Types.ObjectId;
+  slotId?: Types.ObjectId;
+}
+
+export async function expireStaleHolds(
+  scope: HoldExpirationScope = {},
+  now: Date = new Date(),
+  session?: mongoose.ClientSession,
+): Promise<number> {
+  const filter: Record<string, unknown> = {
+    status: "PENDING_PAYMENT",
+    expiresAt: { $lte: now },
+  };
+  if (scope.doctorId) {
+    filter.doctorId = scope.doctorId;
+  }
+  if (scope.patientId) {
+    filter.patientId = scope.patientId;
+  }
+  if (scope.slotId) {
+    filter.slotId = scope.slotId;
+  }
+
+  const findQuery = AppointmentModel.find(filter, { _id: 1, slotId: 1 });
+  if (session) {
+    findQuery.session(session);
+  }
+  const staleHolds = await findQuery.lean<
+    { _id: Types.ObjectId; slotId: Types.ObjectId }[]
+  >();
+
+  if (staleHolds.length === 0) {
+    return 0;
+  }
+
+  const releaseHold = async (
+    hold: { _id: Types.ObjectId; slotId: Types.ObjectId },
+    activeSession: mongoose.ClientSession,
+  ): Promise<boolean> => {
+    const expiredApp = await AppointmentModel.findOneAndUpdate(
+      {
+        _id: hold._id,
+        status: "PENDING_PAYMENT",
+        expiresAt: { $lte: now },
+      },
+      { $set: { status: "EXPIRED" } },
+      { returnDocument: "after", session: activeSession },
+    ).lean<AppointmentDocument | null>();
+
+    if (!expiredApp) {
+      return false;
+    }
+
+    const otherActive = await AppointmentModel.findOne(
+      {
+        slotId: hold.slotId,
+        status: {
+          $in: ["PENDING_PAYMENT", "PENDING", "CONFIRMED", "COMPLETED"],
+        },
+      },
+      { _id: 1 },
+    )
+      .session(activeSession)
+      .lean<{ _id: Types.ObjectId } | null>();
+
+    if (!otherActive) {
+      await SlotModel.updateOne(
+        { _id: hold.slotId, isBooked: true },
+        { $set: { isBooked: false } },
+        { session: activeSession },
+      );
+    }
+
+    return true;
+  };
+
+  let expiredCount = 0;
+
+  if (session) {
+    for (const hold of staleHolds) {
+      if (await releaseHold(hold, session)) {
+        expiredCount += 1;
+      }
+    }
+    return expiredCount;
+  }
+
+  const localSession = await mongoose.startSession();
+  try {
+    await localSession.withTransaction(async () => {
+      for (const hold of staleHolds) {
+        if (await releaseHold(hold, localSession)) {
+          expiredCount += 1;
+        }
+      }
+    });
+  } finally {
+    await localSession.endSession();
+  }
+
+  return expiredCount;
+}
+
 export const appointmentService: AppointmentService = {
   async bookAppointment(
     patientId: string,
@@ -88,6 +199,9 @@ export const appointmentService: AppointmentService = {
       let createdDto: AppointmentDto | null = null;
 
       await session.withTransaction(async () => {
+        const now = new Date();
+        const dhakaNow = getCurrentDhakaDateTime(now);
+
         const patient = await UserModel.findOne(
           { _id: patientObjectId, role: "USER" },
           { name: 1, role: 1 },
@@ -99,8 +213,12 @@ export const appointmentService: AppointmentService = {
           throw new AppError(
             "Forbidden: only registered patient accounts can book appointments",
             403,
+            "FORBIDDEN_ROLE",
           );
         }
+
+        // Atomically expire any stale hold on this slot before attempting reservation
+        await expireStaleHolds({ slotId: slotObjectId }, now, session);
 
         const reservedSlot = await SlotModel.findOneAndUpdate(
           { _id: slotObjectId, isBooked: false },
@@ -114,16 +232,29 @@ export const appointmentService: AppointmentService = {
             .lean<SlotDocument | null>();
 
           if (!existingSlot) {
-            throw new AppError("Consultation slot not found", 404);
+            throw new AppError(
+              "Consultation slot not found",
+              404,
+              "SLOT_NOT_FOUND",
+            );
           }
 
-          throw new AppError("Consultation slot is already booked", 409);
+          throw new AppError(
+            "Consultation slot is currently reserved or already booked",
+            409,
+            "SLOT_ALREADY_RESERVED",
+          );
         }
 
-        if (reservedSlot.date < getTodayDateString()) {
+        if (
+          reservedSlot.date < dhakaNow.date ||
+          (reservedSlot.date === dhakaNow.date &&
+            reservedSlot.startMinutes <= dhakaNow.minutes)
+        ) {
           throw new AppError(
             "Consultation slot is in the past and cannot be booked",
             409,
+            "SLOT_IN_PAST",
           );
         }
 
@@ -149,8 +280,11 @@ export const appointmentService: AppointmentService = {
           throw new AppError(
             "Doctor is not verified or approved for booking",
             409,
+            "DOCTOR_NOT_VERIFIED",
           );
         }
+
+        const expiresAt = new Date(now.getTime() + SLOT_HOLD_DURATION_MS);
 
         const [appointment] = await AppointmentModel.create(
           [
@@ -165,7 +299,8 @@ export const appointmentService: AppointmentService = {
               endTime: reservedSlot.endTime,
               consultationFee: reservedSlot.consultationFee,
               mode: reservedSlot.mode,
-              status: "PENDING",
+              status: "PENDING_PAYMENT",
+              expiresAt,
               cancelledAt: null,
             },
           ],
@@ -186,7 +321,11 @@ export const appointmentService: AppointmentService = {
       return createdDto;
     } catch (error) {
       if (isDuplicateKeyError(error)) {
-        throw new AppError("Consultation slot is already booked", 409);
+        throw new AppError(
+          "Consultation slot is currently reserved or already booked",
+          409,
+          "SLOT_ALREADY_RESERVED",
+        );
       }
       throw error;
     } finally {
@@ -206,8 +345,11 @@ export const appointmentService: AppointmentService = {
       throw new AppError(
         "Forbidden: only registered patient accounts can view appointments",
         403,
+        "FORBIDDEN_ROLE",
       );
     }
+
+    await expireStaleHolds({ patientId: patientObjectId });
 
     const appointments = await AppointmentModel.find({
       patientId: patientObjectId,
@@ -230,6 +372,7 @@ export const appointmentService: AppointmentService = {
       let cancelledDto: AppointmentDto | null = null;
 
       await session.withTransaction(async () => {
+        const now = new Date();
         const existing = await AppointmentModel.findById(appointmentObjectId)
           .session(session)
           .lean<AppointmentDocument | null>();
@@ -246,22 +389,50 @@ export const appointmentService: AppointmentService = {
         }
 
         if (existing.status === "CANCELLED") {
-          throw new AppError("Appointment is already cancelled", 409);
-        }
-
-        if (existing.status !== "PENDING") {
           throw new AppError(
-            `Only pending appointments can be cancelled (current status: ${existing.status})`,
+            "Appointment is already cancelled",
             409,
+            "APPOINTMENT_ALREADY_CANCELLED",
           );
         }
 
-        const now = new Date();
+        if (existing.status === "EXPIRED") {
+          throw new AppError(
+            "Appointment hold has already expired",
+            409,
+            "APPOINTMENT_EXPIRED",
+          );
+        }
+
+        if (
+          existing.status === "PENDING_PAYMENT" &&
+          existing.expiresAt &&
+          existing.expiresAt <= now
+        ) {
+          await expireStaleHolds({ slotId: existing.slotId }, now, session);
+          throw new AppError(
+            "Appointment hold has already expired",
+            409,
+            "APPOINTMENT_EXPIRED",
+          );
+        }
+
+        if (
+          existing.status !== "PENDING_PAYMENT" &&
+          existing.status !== "PENDING"
+        ) {
+          throw new AppError(
+            `Only pending appointments can be cancelled (current status: ${existing.status})`,
+            409,
+            "INVALID_APPOINTMENT_STATUS",
+          );
+        }
+
         const updatedAppointment = await AppointmentModel.findOneAndUpdate(
           {
             _id: appointmentObjectId,
             patientId: patientObjectId,
-            status: "PENDING",
+            status: existing.status,
           },
           {
             $set: {

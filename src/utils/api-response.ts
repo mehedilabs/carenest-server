@@ -14,6 +14,7 @@ export type ValidationErrorDetail = {
 export type ErrorResponse = {
   success: false;
   message: string;
+  code?: string;
   errors?: ValidationErrorDetail[];
 };
 
@@ -36,11 +37,14 @@ export const sendError = (
   message: string,
   statusCode = 500,
   errors?: ValidationErrorDetail[],
+  code?: string,
 ): Response => {
-  const payload: ErrorResponse =
-    errors === undefined
-      ? { success: false, message }
-      : { success: false, message, errors };
+  const payload: ErrorResponse = {
+    success: false,
+    message,
+    ...(code !== undefined ? { code } : {}),
+    ...(errors !== undefined ? { errors } : {}),
+  };
 
   return res.status(statusCode).json(payload);
 };

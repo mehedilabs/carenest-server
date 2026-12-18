@@ -2,10 +2,12 @@ import mongoose, { Schema, type Types } from "mongoose";
 import { SLOT_MODES, type SlotMode } from "./slot.model.js";
 
 export const APPOINTMENT_STATUSES = [
+  "PENDING_PAYMENT",
   "PENDING",
   "CONFIRMED",
   "COMPLETED",
   "CANCELLED",
+  "EXPIRED",
 ] as const;
 
 export type AppointmentStatus = (typeof APPOINTMENT_STATUSES)[number];
@@ -23,6 +25,7 @@ export interface AppointmentDocument {
   consultationFee: number;
   mode: SlotMode;
   status: AppointmentStatus;
+  expiresAt?: Date | null;
   cancelledAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
@@ -56,8 +59,9 @@ const appointmentSchema = new Schema<AppointmentDocument>(
       type: String,
       enum: APPOINTMENT_STATUSES,
       required: true,
-      default: "PENDING",
+      default: "PENDING_PAYMENT",
     },
+    expiresAt: { type: Date, default: null },
     cancelledAt: { type: Date, default: null },
   },
   {
@@ -68,12 +72,13 @@ const appointmentSchema = new Schema<AppointmentDocument>(
 
 appointmentSchema.index({ patientId: 1, createdAt: -1 });
 appointmentSchema.index({ doctorId: 1, date: 1, startTime: 1 });
+appointmentSchema.index({ status: 1, expiresAt: 1 });
 appointmentSchema.index(
   { slotId: 1 },
   {
     unique: true,
     partialFilterExpression: {
-      status: { $in: ["PENDING", "CONFIRMED", "COMPLETED"] },
+      status: { $in: ["PENDING_PAYMENT", "PENDING", "CONFIRMED", "COMPLETED"] },
     },
   },
 );
