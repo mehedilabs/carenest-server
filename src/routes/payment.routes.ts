@@ -3,7 +3,11 @@ import {
   createCheckoutBodySchema,
   createPaymentController,
 } from "../controllers/payment.controller.js";
-import { requireAuth, requireRole } from "../middlewares/auth.js";
+import {
+  requireAuth,
+  requireRole,
+  requireVerifiedOperator,
+} from "../middlewares/auth.js";
 import validateRequest from "../middlewares/validate-request.js";
 import {
   paymentService,
@@ -20,6 +24,14 @@ export function createPaymentRoutes(options: PaymentRoutesOptions = {}) {
   const authMiddleware = options.authMiddleware ?? requireAuth;
   const service = options.service ?? paymentService;
   const controller = createPaymentController(service);
+
+  router.get(
+    "/doctor/my",
+    authMiddleware,
+    requireRole("OPERATOR"),
+    requireVerifiedOperator,
+    controller.listDoctorPayments,
+  );
 
   router.use(authMiddleware, requireRole("USER"));
 

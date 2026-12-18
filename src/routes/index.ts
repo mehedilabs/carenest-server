@@ -1,6 +1,7 @@
 
 import { Router } from "express";
 import adminRoutes from "./admin.routes.js";
+import analyticsRoutes from "./analytics.routes.js";
 import appointmentRoutes from "./appointment.routes.js";
 import {
   createConsultationNoteRoutes,
@@ -19,6 +20,7 @@ router.get("/health", (_req, res) => {
 });
 
 router.use("/admin", adminRoutes);
+router.use("/analytics", analyticsRoutes);
 router.use("/appointments", appointmentRoutes);
 router.use("/prescriptions", createPrescriptionRoutes());
 router.use("/consultation-notes", createConsultationNoteRoutes());

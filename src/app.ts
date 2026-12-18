@@ -3,6 +3,7 @@ import { CLIENT_URL } from "./config/env.js";
 import express from "express";
 import cors from "cors";
 import apiRoutes from "./routes/index.js";
+import analyticsRoutes from "./routes/analytics.routes.js";
 import webhookRoutes, {
   createStripeWebhookMiddleware,
 } from "./routes/webhook.routes.js";
@@ -50,6 +51,7 @@ app.get("/", (_req, res) => {
 
 // API Routes
 app.use("/api/v1", apiRoutes);
+app.use("/api/analytics", analyticsRoutes);
 
 // Error Handling
 app.use(notFound);

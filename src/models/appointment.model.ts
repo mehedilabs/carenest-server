@@ -32,12 +32,21 @@ export const APPOINTMENT_STATUSES = [
   "PENDING_PAYMENT",
   "PENDING",
   "CONFIRMED",
+  "IN_PROGRESS",
   "COMPLETED",
   "CANCELLED",
   "EXPIRED",
 ] as const;
 
 export type AppointmentStatus = (typeof APPOINTMENT_STATUSES)[number];
+
+export const ATTENDANCE_STATUSES = [
+  "NOT_MARKED",
+  "PRESENT",
+  "ABSENT",
+] as const;
+
+export type AttendanceStatus = (typeof ATTENDANCE_STATUSES)[number];
 
 export interface AppointmentDocument {
   _id: Types.ObjectId;
@@ -52,6 +61,13 @@ export interface AppointmentDocument {
   consultationFee: number;
   mode: SlotMode;
   status: AppointmentStatus;
+  attendanceStatus?: AttendanceStatus;
+  attendanceMarkedAt?: Date | null;
+  startedAt?: Date | null;
+  completedAt?: Date | null;
+  patientRating?: number | null;
+  patientReview?: string | null;
+  reviewedAt?: Date | null;
   expiresAt?: Date | null;
   cancelledAt?: Date | null;
   dismissedAt?: Date | null;
@@ -132,6 +148,18 @@ const appointmentSchema = new Schema<AppointmentDocument>(
       required: true,
       default: "PENDING_PAYMENT",
     },
+    attendanceStatus: {
+      type: String,
+      enum: ATTENDANCE_STATUSES,
+      required: true,
+      default: "NOT_MARKED",
+    },
+    attendanceMarkedAt: { type: Date, default: null },
+    startedAt: { type: Date, default: null },
+    completedAt: { type: Date, default: null },
+    patientRating: { type: Number, min: 1, max: 5, default: null },
+    patientReview: { type: String, maxlength: 1000, default: null },
+    reviewedAt: { type: Date, default: null },
     expiresAt: { type: Date, default: null },
     cancelledAt: { type: Date, default: null },
     dismissedAt: { type: Date, default: null },
@@ -154,7 +182,15 @@ appointmentSchema.index(
   {
     unique: true,
     partialFilterExpression: {
-      status: { $in: ["PENDING_PAYMENT", "PENDING", "CONFIRMED", "COMPLETED"] },
+      status: {
+        $in: [
+          "PENDING_PAYMENT",
+          "PENDING",
+          "CONFIRMED",
+          "IN_PROGRESS",
+          "COMPLETED",
+        ],
+      },
     },
   },
 );

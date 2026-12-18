@@ -3,6 +3,9 @@ import multer from "multer";
 import {
   createAppointmentBodySchema,
   createAppointmentController,
+  submitPatientReviewBodySchema,
+  updateAttendanceBodySchema,
+  updateDoctorAppointmentStatusBodySchema,
 } from "../controllers/appointment.controller.js";
 import { requireAuth, requireRole, requireVerifiedOperator } from "../middlewares/auth.js";
 import validateRequest from "../middlewares/validate-request.js";
@@ -76,6 +79,24 @@ export function createAppointmentRoutes(
     controller.listDoctorAppointments,
   );
 
+  router.patch(
+    "/:appointmentId/attendance",
+    authMiddleware,
+    requireRole("OPERATOR"),
+    requireVerifiedOperator,
+    validateRequest(updateAttendanceBodySchema),
+    controller.markAppointmentAttendance,
+  );
+
+  router.patch(
+    "/:appointmentId/status",
+    authMiddleware,
+    requireRole("OPERATOR"),
+    requireVerifiedOperator,
+    validateRequest(updateDoctorAppointmentStatusBodySchema),
+    controller.updateDoctorAppointmentStatus,
+  );
+
   router.get(
     "/:appointmentId/reports/:fileId",
     authMiddleware,
@@ -98,6 +119,11 @@ export function createAppointmentRoutes(
   router.get("/my", controller.listMyAppointments);
   router.patch("/:appointmentId/cancel", controller.cancelAppointment);
   router.patch("/:appointmentId/dismiss", controller.dismissAppointment);
+  router.post(
+    "/:appointmentId/review",
+    validateRequest(submitPatientReviewBodySchema),
+    controller.submitPatientReview,
+  );
 
   return router;
 }

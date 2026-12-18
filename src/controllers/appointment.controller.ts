@@ -108,6 +108,30 @@ export const createAppointmentBodySchema = z
   })
   .strict();
 
+export const updateAttendanceBodySchema = z
+  .object({
+    attendanceStatus: z.enum(["PRESENT", "ABSENT"]),
+  })
+  .strict();
+
+export const updateDoctorAppointmentStatusBodySchema = z
+  .object({
+    status: z.enum(["IN_PROGRESS", "COMPLETED"]),
+  })
+  .strict();
+
+export const submitPatientReviewBodySchema = z
+  .object({
+    rating: z.number().int().min(1, "Rating must be at least 1").max(5, "Rating must be at most 5"),
+    review: z
+      .string()
+      .trim()
+      .max(1000, "Review must be at most 1000 characters")
+      .nullable()
+      .optional(),
+  })
+  .strict();
+
 export function createAppointmentController(service: AppointmentService) {
   return {
     bookAppointment: async (
@@ -319,6 +343,95 @@ export function createAppointmentController(service: AppointmentService) {
 
         const result = await service.listDoctorAppointments(doctorId, query);
         sendSuccess(res, "Doctor appointments retrieved successfully", result);
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    markAppointmentAttendance: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const doctorId = req.user?.id;
+        if (!doctorId) {
+          sendError(res, "Unauthorized: authentication required", 401);
+          return;
+        }
+        const appointmentId = String(req.params.appointmentId ?? "");
+        const { attendanceStatus } = req.body as {
+          attendanceStatus: "PRESENT" | "ABSENT";
+        };
+        const appointment = await service.markDoctorAppointmentAttendance(
+          doctorId,
+          appointmentId,
+          attendanceStatus,
+        );
+        sendSuccess(res, "Patient attendance updated successfully", {
+          appointment,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    updateDoctorAppointmentStatus: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const doctorId = req.user?.id;
+        if (!doctorId) {
+          sendError(res, "Unauthorized: authentication required", 401);
+          return;
+        }
+        const appointmentId = String(req.params.appointmentId ?? "");
+        const { status } = req.body as { status: "IN_PROGRESS" | "COMPLETED" };
+        const appointment = await service.updateDoctorAppointmentStatus(
+          doctorId,
+          appointmentId,
+          status,
+        );
+        sendSuccess(res, "Appointment status updated successfully", {
+          appointment,
+        });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    submitPatientReview: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const patientId = req.user?.id;
+        if (!patientId) {
+          sendError(res, "Unauthorized: authentication required", 401);
+          return;
+        }
+        const appointmentId = String(req.params.appointmentId ?? "");
+        const { rating, review } = req.body as {
+          rating: number;
+          review?: string | null;
+        };
+        const appointment = await service.submitPatientReview(
+          patientId,
+          appointmentId,
+          {
+            rating,
+            ...(review !== undefined ? { review } : {}),
+          },
+        );
+        sendSuccess(
+          res,
+          "Doctor review submitted successfully",
+          { appointment },
+          201,
+        );
       } catch (error) {
         next(error);
       }

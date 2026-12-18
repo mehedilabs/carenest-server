@@ -752,6 +752,7 @@ describe("Phase 3: Doctor Prescriptions & Consultation Notes", () => {
           date: "2027-02-15",
           startTime: "10:00",
           endTime: "10:30",
+          status: "COMPLETED",
         }),
       });
       (PrescriptionModel as unknown as { findOne: unknown }).findOne = () => ({
@@ -781,6 +782,31 @@ describe("Phase 3: Doctor Prescriptions & Consultation Notes", () => {
             },
           }),
         /Simulated MongoDB prescription write failure/,
+      );
+
+      // Verify non-COMPLETED appointment cannot have a prescription issued
+      (AppointmentModel as unknown as { findById: unknown }).findById = () => ({
+        lean: async () => ({
+          _id: new Types.ObjectId(appointmentAId),
+          doctorId: new Types.ObjectId(doctorAId),
+          patientId: new Types.ObjectId(patientAId),
+          doctorName: "Dr. Nusrat Jahan",
+          patientName: "Amina Rahman",
+          date: "2027-02-15",
+          startTime: "10:00",
+          endTime: "10:30",
+          status: "CONFIRMED",
+        }),
+      });
+      await assert.rejects(
+        () =>
+          realService.upsertPrescription(doctorAId, appointmentAId, {
+            writtenText: "Paracetamol 500mg",
+          }),
+        (err: unknown) =>
+          err instanceof AppError &&
+          err.statusCode === 409 &&
+          err.code === "APPOINTMENT_NOT_COMPLETED",
       );
 
       await assert.rejects(

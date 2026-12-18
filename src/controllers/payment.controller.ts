@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { z } from "zod";
+import { PAYMENT_STATUSES, type PaymentStatus } from "../models/payment.model.js";
 import type { PaymentService } from "../services/payment.service.js";
 import { sendError, sendSuccess } from "../utils/api-response.js";
 
@@ -8,6 +9,22 @@ export const createCheckoutBodySchema = z
     appointmentId: z.string().trim().min(1, "Appointment ID is required"),
   })
   .strict();
+
+export const listDoctorPaymentsQuerySchema = z.object({
+  page: z.preprocess(
+    (v) => (v === undefined || v === "" ? 1 : Number(v)),
+    z.number().int().min(1).default(1),
+  ),
+  limit: z.preprocess(
+    (v) => (v === undefined || v === "" ? 20 : Number(v)),
+    z.number().int().min(1).max(50).default(20),
+  ),
+  status: z.preprocess(
+    (v) =>
+      typeof v === "string" && v.trim() ? v.trim().toUpperCase() : undefined,
+    z.enum(PAYMENT_STATUSES).optional(),
+  ),
+});
 
 export function createPaymentController(service: PaymentService) {
   return {
@@ -54,6 +71,45 @@ export function createPaymentController(service: PaymentService) {
 
         const payments = await service.listMyPayments(patientId);
         sendSuccess(res, "Payments retrieved successfully", { payments });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listDoctorPayments: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const doctorId = req.user?.id;
+        if (!doctorId) {
+          sendError(res, "Unauthorized: authentication required", 401);
+          return;
+        }
+
+        const parsed = listDoctorPaymentsQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          sendError(
+            res,
+            "Invalid query parameters",
+            400,
+            parsed.error.issues.map((issue) => ({
+              field: issue.path.join(".") || "query",
+              message: issue.message,
+            })),
+          );
+          return;
+        }
+
+        const result = await service.listDoctorPayments(doctorId, {
+          page: parsed.data.page,
+          limit: parsed.data.limit,
+          ...(parsed.data.status
+            ? { status: parsed.data.status as PaymentStatus }
+            : {}),
+        });
+        sendSuccess(res, "Doctor payments retrieved successfully", result);
       } catch (error) {
         next(error);
       }

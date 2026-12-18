@@ -4,6 +4,7 @@ import {
   type AppointmentDocument,
   type AppointmentMedicalDetails,
   type AppointmentStatus,
+  type AttendanceStatus,
 } from "../models/appointment.model.js";
 import { OperatorApplicationModel } from "../models/operator-application.model.js";
 import { PaymentModel } from "../models/payment.model.js";
@@ -95,6 +96,9 @@ export interface AppointmentDto {
   expiresAt: string | null;
   cancelledAt: string | null;
   dismissedAt: string | null;
+  patientRating: number | null;
+  patientReview: string | null;
+  reviewedAt: string | null;
   medicalDetails: MedicalDetailsDto | null;
   createdAt: string;
   updatedAt: string;
@@ -122,6 +126,13 @@ export interface DoctorAppointmentDto {
   consultationFee: number;
   mode: SlotMode;
   status: AppointmentStatus;
+  attendanceStatus: AttendanceStatus;
+  attendanceMarkedAt: string | null;
+  startedAt: string | null;
+  completedAt: string | null;
+  patientRating: number | null;
+  patientReview: string | null;
+  reviewedAt: string | null;
   expiresAt: string | null;
   cancelledAt: string | null;
   medicalDetails: {
@@ -169,6 +180,21 @@ export interface AppointmentService {
     doctorId: string,
     query?: DoctorAppointmentsQueryOptions,
   ): Promise<PaginatedDoctorAppointmentsResult>;
+  markDoctorAppointmentAttendance(
+    doctorId: string,
+    appointmentId: string,
+    attendanceStatus: "PRESENT" | "ABSENT",
+  ): Promise<DoctorAppointmentDto>;
+  updateDoctorAppointmentStatus(
+    doctorId: string,
+    appointmentId: string,
+    nextStatus: "IN_PROGRESS" | "COMPLETED",
+  ): Promise<DoctorAppointmentDto>;
+  submitPatientReview(
+    patientId: string,
+    appointmentId: string,
+    input: { rating: number; review?: string | null },
+  ): Promise<AppointmentDto>;
   cancelAppointment(
     patientId: string,
     appointmentId: string,
@@ -238,6 +264,14 @@ export function mapAppointmentDto(
       : null,
     dismissedAt: appointment.dismissedAt
       ? appointment.dismissedAt.toISOString()
+      : null,
+    patientRating:
+      typeof appointment.patientRating === "number"
+        ? appointment.patientRating
+        : null,
+    patientReview: appointment.patientReview ?? null,
+    reviewedAt: appointment.reviewedAt
+      ? appointment.reviewedAt.toISOString()
       : null,
     medicalDetails: appointment.medicalDetails
       ? {
@@ -1299,65 +1333,320 @@ export function createAppointmentService(
 
     const patientMap = new Map(patients.map((p) => [p._id.toString(), p]));
 
-    const mapped: DoctorAppointmentDto[] = appointments.map((apt) => {
-      const patient = patientMap.get(apt.patientId.toString());
-      return {
-        id: apt._id.toString(),
-        patientId: apt.patientId.toString(),
-        doctorId: apt.doctorId.toString(),
-        slotId: apt.slotId.toString(),
-        patientName: patient?.name?.trim() || apt.patientName,
-        patientEmail: patient?.email ?? null,
-        patientImage: patient?.image ?? null,
-        date: apt.date,
-        startTime: apt.startTime,
-        endTime: apt.endTime,
-        consultationFee: apt.consultationFee,
-        mode: apt.mode,
-        status: apt.status,
-        expiresAt: apt.expiresAt ? apt.expiresAt.toISOString() : null,
-        cancelledAt: apt.cancelledAt ? apt.cancelledAt.toISOString() : null,
-        medicalDetails: apt.medicalDetails
-          ? {
-              patientPhone: apt.medicalDetails.patientPhone ?? null,
-              reasonForVisit: apt.medicalDetails.reasonForVisit,
-              symptomsDescription: apt.medicalDetails.symptomsDescription,
-              symptomDuration: apt.medicalDetails.symptomDuration ?? null,
-              medicalHistory: apt.medicalDetails.medicalHistory ?? null,
-              currentMedications:
-                apt.medicalDetails.currentMedications ?? null,
-              allergies: apt.medicalDetails.allergies ?? null,
-              medicalReports: apt.medicalDetails.medicalReports
-                ? {
-                    notes: apt.medicalDetails.medicalReports.notes ?? null,
-                    reportUrl:
-                      apt.medicalDetails.medicalReports.reportUrl ?? null,
-                    files: (
-                      apt.medicalDetails.medicalReports.files ?? []
-                    ).map((file) => ({
-                      fileId: file.fileId,
-                      originalName: file.originalName,
-                      mimeType: file.mimeType,
-                      sizeBytes: file.sizeBytes,
-                      uploadedAt:
-                        file.uploadedAt instanceof Date
-                          ? file.uploadedAt.toISOString()
-                          : new Date(file.uploadedAt).toISOString(),
-                    })),
-                  }
-                : null,
-            }
-          : null,
-        createdAt: apt.createdAt.toISOString(),
-        updatedAt: apt.updatedAt.toISOString(),
-      };
-    });
+    const mapped: DoctorAppointmentDto[] = appointments.map((apt) =>
+      mapDoctorAppointmentDto(apt, patientMap.get(apt.patientId.toString())),
+    );
 
     return {
       appointments: mapped,
       pagination: { page, limit, total, totalPages },
     };
   },
+
+  async markDoctorAppointmentAttendance(
+    doctorId: string,
+    appointmentId: string,
+    attendanceStatus: "PRESENT" | "ABSENT",
+  ): Promise<DoctorAppointmentDto> {
+    const doctorObjectId = parseObjectId(doctorId, "doctor ID");
+    const appointmentObjectId = parseObjectId(appointmentId, "appointment ID");
+
+    const doctor = await UserModel.findOne(
+      { _id: doctorObjectId, role: "OPERATOR", operatorVerified: true },
+      { _id: 1 },
+    ).lean<{ _id: Types.ObjectId } | null>();
+
+    if (!doctor) {
+      throw new AppError(
+        "Forbidden: only verified doctors can manage patient attendance",
+        403,
+        "FORBIDDEN_OPERATOR",
+      );
+    }
+
+    const existing = await AppointmentModel.findById(
+      appointmentObjectId,
+    ).lean<AppointmentDocument | null>();
+
+    if (!existing) {
+      throw new AppError("Appointment not found", 404, "APPOINTMENT_NOT_FOUND");
+    }
+    if (existing.doctorId.toString() !== doctorObjectId.toString()) {
+      throw new AppError(
+        "Forbidden: you can only mark attendance for your own appointments",
+        403,
+        "FORBIDDEN_DOCTOR_APPOINTMENT",
+      );
+    }
+
+    if (
+      existing.status === "PENDING_PAYMENT" ||
+      existing.status === "CANCELLED" ||
+      existing.status === "EXPIRED"
+    ) {
+      throw new AppError(
+        "Cannot mark attendance for an unconfirmed, cancelled, or expired appointment",
+        409,
+        "INVALID_APPOINTMENT_STATE",
+      );
+    }
+
+    const updated = await AppointmentModel.findOneAndUpdate(
+      { _id: appointmentObjectId, doctorId: doctorObjectId },
+      {
+        $set: {
+          attendanceStatus,
+          attendanceMarkedAt: new Date(),
+        },
+      },
+      { returnDocument: "after" },
+    ).lean<AppointmentDocument | null>();
+
+    if (!updated) {
+      throw new AppError("Appointment not found", 404, "APPOINTMENT_NOT_FOUND");
+    }
+
+    const patient = await UserModel.findById(updated.patientId, {
+      name: 1,
+      email: 1,
+      image: 1,
+    }).lean<{ _id: Types.ObjectId; name?: string; email?: string; image?: string | null } | null>();
+
+    return mapDoctorAppointmentDto(updated, patient ?? undefined);
+  },
+
+  async updateDoctorAppointmentStatus(
+    doctorId: string,
+    appointmentId: string,
+    nextStatus: "IN_PROGRESS" | "COMPLETED",
+  ): Promise<DoctorAppointmentDto> {
+    const doctorObjectId = parseObjectId(doctorId, "doctor ID");
+    const appointmentObjectId = parseObjectId(appointmentId, "appointment ID");
+
+    const doctor = await UserModel.findOne(
+      { _id: doctorObjectId, role: "OPERATOR", operatorVerified: true },
+      { _id: 1 },
+    ).lean<{ _id: Types.ObjectId } | null>();
+
+    if (!doctor) {
+      throw new AppError(
+        "Forbidden: only verified doctors can update appointment progress",
+        403,
+        "FORBIDDEN_OPERATOR",
+      );
+    }
+
+    const existing = await AppointmentModel.findById(
+      appointmentObjectId,
+    ).lean<AppointmentDocument | null>();
+
+    if (!existing) {
+      throw new AppError("Appointment not found", 404, "APPOINTMENT_NOT_FOUND");
+    }
+    if (existing.doctorId.toString() !== doctorObjectId.toString()) {
+      throw new AppError(
+        "Forbidden: you can only update your own appointments",
+        403,
+        "FORBIDDEN_DOCTOR_APPOINTMENT",
+      );
+    }
+
+    const allowedFrom: Record<"IN_PROGRESS" | "COMPLETED", AppointmentStatus[]> = {
+      IN_PROGRESS: ["PENDING", "CONFIRMED"],
+      COMPLETED: ["PENDING", "CONFIRMED", "IN_PROGRESS"],
+    };
+
+    if (!allowedFrom[nextStatus].includes(existing.status)) {
+      throw new AppError(
+        `Cannot transition appointment from ${existing.status} to ${nextStatus}`,
+        409,
+        "INVALID_APPOINTMENT_TRANSITION",
+      );
+    }
+
+    const now = new Date();
+    const updateSet: Record<string, unknown> = { status: nextStatus };
+    if (nextStatus === "IN_PROGRESS") {
+      updateSet.startedAt = existing.startedAt ?? now;
+    } else if (nextStatus === "COMPLETED") {
+      updateSet.startedAt = existing.startedAt ?? now;
+      updateSet.completedAt = now;
+    }
+
+    const updated = await AppointmentModel.findOneAndUpdate(
+      {
+        _id: appointmentObjectId,
+        doctorId: doctorObjectId,
+        status: { $in: allowedFrom[nextStatus] },
+      },
+      { $set: updateSet },
+      { returnDocument: "after" },
+    ).lean<AppointmentDocument | null>();
+
+    if (!updated) {
+      throw new AppError(
+        "Appointment status changed concurrently; please refresh and retry",
+        409,
+        "INVALID_APPOINTMENT_TRANSITION",
+      );
+    }
+
+    const patient = await UserModel.findById(updated.patientId, {
+      name: 1,
+      email: 1,
+      image: 1,
+    }).lean<{ _id: Types.ObjectId; name?: string; email?: string; image?: string | null } | null>();
+
+    return mapDoctorAppointmentDto(updated, patient ?? undefined);
+  },
+
+  async submitPatientReview(
+    patientId: string,
+    appointmentId: string,
+    input: { rating: number; review?: string | null },
+  ): Promise<AppointmentDto> {
+    const patientObjectId = parseObjectId(patientId, "patient ID");
+    const appointmentObjectId = parseObjectId(appointmentId, "appointment ID");
+
+    const patient = await UserModel.findOne(
+      { _id: patientObjectId, role: "USER" },
+      { _id: 1 },
+    ).lean<{ _id: Types.ObjectId } | null>();
+
+    if (!patient) {
+      throw new AppError(
+        "Forbidden: only registered patient accounts can submit reviews",
+        403,
+        "FORBIDDEN_ROLE",
+      );
+    }
+
+    const existing = await AppointmentModel.findById(appointmentObjectId).lean<
+      AppointmentDocument | null
+    >();
+
+    if (!existing) {
+      throw new AppError("Appointment not found", 404, "APPOINTMENT_NOT_FOUND");
+    }
+
+    if (existing.patientId.toString() !== patientObjectId.toString()) {
+      throw new AppError(
+        "Forbidden: you can only review your own appointments",
+        403,
+        "FORBIDDEN_APPOINTMENT_ACCESS",
+      );
+    }
+
+    if (existing.status !== "COMPLETED") {
+      throw new AppError(
+        "You can only rate and review completed appointments",
+        409,
+        "APPOINTMENT_NOT_COMPLETED",
+      );
+    }
+
+    if (existing.patientRating != null) {
+      throw new AppError(
+        "You have already submitted a review for this appointment",
+        409,
+        "REVIEW_ALREADY_SUBMITTED",
+      );
+    }
+
+    const normalizedReview = input.review?.trim() || null;
+    const now = new Date();
+
+    const updated = await AppointmentModel.findOneAndUpdate(
+      {
+        _id: appointmentObjectId,
+        patientId: patientObjectId,
+        status: "COMPLETED",
+        patientRating: null,
+      },
+      {
+        $set: {
+          patientRating: input.rating,
+          patientReview: normalizedReview,
+          reviewedAt: now,
+        },
+      },
+      { returnDocument: "after" },
+    ).lean<AppointmentDocument | null>();
+
+    if (!updated) {
+      throw new AppError(
+        "Review could not be submitted because it was already recorded or the appointment is not completed",
+        409,
+        "REVIEW_ALREADY_SUBMITTED",
+      );
+    }
+
+    return mapAppointmentDto(updated);
+  },
+  };
+}
+
+function mapDoctorAppointmentDto(
+  apt: AppointmentDocument,
+  patient?: { name?: string; email?: string; image?: string | null },
+): DoctorAppointmentDto {
+  return {
+    id: apt._id.toString(),
+    patientId: apt.patientId.toString(),
+    doctorId: apt.doctorId.toString(),
+    slotId: apt.slotId.toString(),
+    patientName: patient?.name?.trim() || apt.patientName,
+    patientEmail: patient?.email ?? null,
+    patientImage: patient?.image ?? null,
+    date: apt.date,
+    startTime: apt.startTime,
+    endTime: apt.endTime,
+    consultationFee: apt.consultationFee,
+    mode: apt.mode,
+    status: apt.status,
+    attendanceStatus: apt.attendanceStatus ?? "NOT_MARKED",
+    attendanceMarkedAt: apt.attendanceMarkedAt
+      ? apt.attendanceMarkedAt.toISOString()
+      : null,
+    startedAt: apt.startedAt ? apt.startedAt.toISOString() : null,
+    completedAt: apt.completedAt ? apt.completedAt.toISOString() : null,
+    patientRating:
+      typeof apt.patientRating === "number" ? apt.patientRating : null,
+    patientReview: apt.patientReview ?? null,
+    reviewedAt: apt.reviewedAt ? apt.reviewedAt.toISOString() : null,
+    expiresAt: apt.expiresAt ? apt.expiresAt.toISOString() : null,
+    cancelledAt: apt.cancelledAt ? apt.cancelledAt.toISOString() : null,
+    medicalDetails: apt.medicalDetails
+      ? {
+          patientPhone: apt.medicalDetails.patientPhone ?? null,
+          reasonForVisit: apt.medicalDetails.reasonForVisit,
+          symptomsDescription: apt.medicalDetails.symptomsDescription,
+          symptomDuration: apt.medicalDetails.symptomDuration ?? null,
+          medicalHistory: apt.medicalDetails.medicalHistory ?? null,
+          currentMedications: apt.medicalDetails.currentMedications ?? null,
+          allergies: apt.medicalDetails.allergies ?? null,
+          medicalReports: apt.medicalDetails.medicalReports
+            ? {
+                notes: apt.medicalDetails.medicalReports.notes ?? null,
+                reportUrl: apt.medicalDetails.medicalReports.reportUrl ?? null,
+                files: (apt.medicalDetails.medicalReports.files ?? []).map(
+                  (file) => ({
+                    fileId: file.fileId,
+                    originalName: file.originalName,
+                    mimeType: file.mimeType,
+                    sizeBytes: file.sizeBytes,
+                    uploadedAt:
+                      file.uploadedAt instanceof Date
+                        ? file.uploadedAt.toISOString()
+                        : new Date(file.uploadedAt).toISOString(),
+                  }),
+                ),
+              }
+            : null,
+        }
+      : null,
+    createdAt: apt.createdAt.toISOString(),
+    updatedAt: apt.updatedAt.toISOString(),
   };
 }
 

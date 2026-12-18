@@ -58,6 +58,8 @@ export interface PublicDoctorDto {
   city: string;
   consultationFee: number;
   verified: true;
+  averageRating: number | null;
+  reviewCount: number;
 }
 
 export interface DoctorQueryOptions {
@@ -242,6 +244,8 @@ export function buildPublicDoctors(
       city: application.city,
       consultationFee: application.consultationFee,
       verified: true,
+      averageRating: null,
+      reviewCount: 0,
     });
   }
 
@@ -337,6 +341,33 @@ export const doctorService: DoctorService = {
             { $skip: (page - 1) * limit },
             { $limit: limit },
             {
+              $lookup: {
+                from: "appointments",
+                let: { doctorId: "$user._id" },
+                pipeline: [
+                  {
+                    $match: {
+                      $expr: { $eq: ["$doctorId", "$$doctorId"] },
+                      patientRating: { $gte: 1, $lte: 5 },
+                    },
+                  },
+                  {
+                    $group: {
+                      _id: null,
+                      averageRating: { $avg: "$patientRating" },
+                      reviewCount: { $sum: 1 },
+                    },
+                  },
+                ],
+                as: "ratingSummary",
+              },
+            },
+            {
+              $addFields: {
+                ratingSummaryDoc: { $arrayElemAt: ["$ratingSummary", 0] },
+              },
+            },
+            {
               $project: {
                 _id: 0,
                 id: { $toString: "$user._id" },
@@ -348,6 +379,16 @@ export const doctorService: DoctorService = {
                 city: 1,
                 consultationFee: 1,
                 verified: { $literal: true },
+                averageRating: {
+                  $cond: [
+                    { $gt: [{ $ifNull: ["$ratingSummaryDoc.reviewCount", 0] }, 0] },
+                    { $round: ["$ratingSummaryDoc.averageRating", 2] },
+                    null,
+                  ],
+                },
+                reviewCount: {
+                  $ifNull: ["$ratingSummaryDoc.reviewCount", 0],
+                },
               },
             },
           ],

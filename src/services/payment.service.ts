@@ -52,11 +52,30 @@ export interface PaymentDto {
   refundedAt: string | null;
   dismissedAt: string | null;
   doctorName?: string | null;
+  patientName?: string | null;
   appointmentDate?: string | null;
   appointmentStartTime?: string | null;
   appointmentEndTime?: string | null;
+  appointmentMode?: string | null;
+  paymentMethod?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface DoctorPaymentsQueryOptions {
+  status?: PaymentStatus;
+  page?: number;
+  limit?: number;
+}
+
+export interface PaginatedDoctorPaymentsResult {
+  payments: PaymentDto[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
 }
 
 export interface CheckoutSessionResponse {
@@ -77,6 +96,10 @@ export interface PaymentService {
     appointmentId: string,
   ): Promise<CheckoutSessionResponse>;
   listMyPayments(patientId: string): Promise<PaymentDto[]>;
+  listDoctorPayments(
+    doctorId: string,
+    query?: DoctorPaymentsQueryOptions,
+  ): Promise<PaginatedDoctorPaymentsResult>;
   dismissPayment(patientId: string, paymentId: string): Promise<PaymentDto>;
   getAppointmentPayment(
     patientId: string,
@@ -109,9 +132,12 @@ function parseObjectId(id: string, label: string): Types.ObjectId {
 
 export interface PaymentAppointmentEnrichment {
   doctorName?: string | null;
+  patientName?: string | null;
   appointmentDate?: string | null;
   appointmentStartTime?: string | null;
   appointmentEndTime?: string | null;
+  appointmentMode?: string | null;
+  paymentMethod?: string;
 }
 
 function mapPaymentDto(
@@ -138,6 +164,9 @@ function mapPaymentDto(
     ...(enrichment.doctorName !== undefined
       ? { doctorName: enrichment.doctorName }
       : {}),
+    ...(enrichment.patientName !== undefined
+      ? { patientName: enrichment.patientName }
+      : {}),
     ...(enrichment.appointmentDate !== undefined
       ? { appointmentDate: enrichment.appointmentDate }
       : {}),
@@ -146,6 +175,12 @@ function mapPaymentDto(
       : {}),
     ...(enrichment.appointmentEndTime !== undefined
       ? { appointmentEndTime: enrichment.appointmentEndTime }
+      : {}),
+    ...(enrichment.appointmentMode !== undefined
+      ? { appointmentMode: enrichment.appointmentMode }
+      : {}),
+    ...(enrichment.paymentMethod !== undefined
+      ? { paymentMethod: enrichment.paymentMethod }
       : {}),
     createdAt: payment.createdAt.toISOString(),
     updatedAt: payment.updatedAt.toISOString(),
@@ -930,6 +965,97 @@ export function createPaymentService(
           appointmentEndTime: apt?.endTime ?? null,
         });
       });
+    },
+
+    async listDoctorPayments(
+      doctorId: string,
+      query: DoctorPaymentsQueryOptions = {},
+    ): Promise<PaginatedDoctorPaymentsResult> {
+      const doctorObjectId = parseObjectId(doctorId, "doctor ID");
+
+      const doctor = await UserModel.findOne(
+        { _id: doctorObjectId, role: "OPERATOR", operatorVerified: true },
+        { _id: 1 },
+      ).lean<{ _id: Types.ObjectId } | null>();
+
+      if (!doctor) {
+        throw new AppError(
+          "Forbidden: only verified doctors can view consultation payments",
+          403,
+          "FORBIDDEN_OPERATOR",
+        );
+      }
+
+      const page = Math.max(1, query.page ?? 1);
+      const limit = Math.min(50, Math.max(1, query.limit ?? 20));
+      const filter: Record<string, unknown> = { doctorId: doctorObjectId };
+      if (query.status) {
+        filter.status = query.status;
+      }
+
+      const [total, payments] = await Promise.all([
+        PaymentModel.countDocuments(filter),
+        PaymentModel.find(filter)
+          .sort({ createdAt: -1 })
+          .skip((page - 1) * limit)
+          .limit(limit)
+          .lean<PaymentDocument[]>(),
+      ]);
+
+      const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+
+      if (payments.length === 0) {
+        return {
+          payments: [],
+          pagination: { page, limit, total, totalPages },
+        };
+      }
+
+      const appointmentIds = Array.from(
+        new Set(payments.map((p) => p.appointmentId.toString())),
+      ).map((id) => new Types.ObjectId(id));
+
+      const relatedAppointments = await AppointmentModel.find(
+        { _id: { $in: appointmentIds } },
+        {
+          patientName: 1,
+          doctorName: 1,
+          date: 1,
+          startTime: 1,
+          endTime: 1,
+          mode: 1,
+        },
+      ).lean<
+        {
+          _id: Types.ObjectId;
+          patientName?: string;
+          doctorName?: string;
+          date?: string;
+          startTime?: string;
+          endTime?: string;
+          mode?: string;
+        }[]
+      >();
+
+      const appointmentMap = new Map(
+        relatedAppointments.map((a) => [a._id.toString(), a]),
+      );
+
+      return {
+        payments: payments.map((p) => {
+          const apt = appointmentMap.get(p.appointmentId.toString());
+          return mapPaymentDto(p, {
+            patientName: apt?.patientName ?? "Patient",
+            doctorName: apt?.doctorName ?? null,
+            appointmentDate: apt?.date ?? null,
+            appointmentStartTime: apt?.startTime ?? null,
+            appointmentEndTime: apt?.endTime ?? null,
+            appointmentMode: apt?.mode ?? null,
+            paymentMethod: "Stripe Checkout",
+          });
+        }),
+        pagination: { page, limit, total, totalPages },
+      };
     },
 
     async dismissPayment(

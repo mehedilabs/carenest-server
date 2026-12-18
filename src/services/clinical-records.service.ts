@@ -361,6 +361,14 @@ export function createClinicalRecordsService(
           appointmentId,
         );
 
+        if (appointment.status !== "COMPLETED") {
+          throw new AppError(
+            "Prescriptions can only be issued after the appointment is marked COMPLETED",
+            409,
+            "APPOINTMENT_NOT_COMPLETED",
+          );
+        }
+
         const existing = await PrescriptionModel.findOne({
           appointmentId: appointment._id,
         }).lean<PrescriptionDocument | null>();
