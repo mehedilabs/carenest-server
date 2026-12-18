@@ -3,7 +3,9 @@ import { CLIENT_URL } from "./config/env.js";
 import express from "express";
 import cors from "cors";
 import apiRoutes from "./routes/index.js";
-import webhookRoutes from "./routes/webhook.routes.js";
+import webhookRoutes, {
+  createStripeWebhookMiddleware,
+} from "./routes/webhook.routes.js";
 import notFound from "./middlewares/not-found.js";
 import errorHandler from "./middlewares/error-handler.js";
 import { sendSuccess } from "./utils/api-response.js";
@@ -19,8 +21,9 @@ app.use(
   }),
 );
 
-// Mount Stripe webhook before express.json() so raw request body is preserved for signature verification
+// Mount Stripe webhooks before express.json() and requireAuth so raw request body is preserved for signature verification
 app.use("/api/v1/webhooks", webhookRoutes);
+app.post("/api/v1/payments/webhook", ...createStripeWebhookMiddleware());
 
 // Skip JSON parsing on multipart upload routes so Multer handles multipart/form-data streams
 const jsonParser = express.json();
@@ -28,6 +31,8 @@ app.use((req, res, next) => {
   const contentType = req.headers["content-type"] ?? "";
   if (
     req.path === "/api/v1/appointments/medical-reports" ||
+    req.path === "/api/v1/payments/webhook" ||
+    req.path.startsWith("/api/v1/webhooks") ||
     contentType.toLowerCase().startsWith("multipart/form-data")
   ) {
     next();

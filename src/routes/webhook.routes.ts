@@ -5,15 +5,21 @@ import {
   type PaymentService,
 } from "../services/payment.service.js";
 
-export function createWebhookRoutes(service: PaymentService = paymentService) {
-  const router = Router();
+export function createStripeWebhookMiddleware(
+  service: PaymentService = paymentService,
+) {
   const controller = createPaymentController(service);
-
-  router.post(
-    "/stripe",
+  return [
     express.raw({ type: "application/json" }),
     controller.handleStripeWebhook,
-  );
+  ] as const;
+}
+
+export function createWebhookRoutes(service: PaymentService = paymentService) {
+  const router = Router();
+  const [rawBodyMiddleware, handler] = createStripeWebhookMiddleware(service);
+
+  router.post("/stripe", rawBodyMiddleware, handler);
 
   return router;
 }

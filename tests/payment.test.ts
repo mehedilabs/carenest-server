@@ -25,7 +25,10 @@ import {
   type WebhookEventStatus,
 } from "../src/models/stripe-webhook-event.model.js";
 import { createPaymentRoutes } from "../src/routes/payment.routes.js";
-import { createWebhookRoutes } from "../src/routes/webhook.routes.js";
+import {
+  createStripeWebhookMiddleware,
+  createWebhookRoutes,
+} from "../src/routes/webhook.routes.js";
 import {
   createPaymentService,
   type CheckoutSessionResponse,
@@ -804,6 +807,10 @@ before(async () => {
 
   const app = express();
   app.use("/api/v1/webhooks", createWebhookRoutes(harness.service));
+  app.post(
+    "/api/v1/payments/webhook",
+    ...createStripeWebhookMiddleware(harness.service),
+  );
   app.use(express.json());
   app.use(
     "/api/v1/payments",
@@ -1717,6 +1724,100 @@ describe("Stripe Checkout, Webhook, Expiry & Refund Safety", () => {
     assert.equal(
       listBody.data.payments.some((p) => p.id === paidId),
       true,
+    );
+  });
+
+  it("handles POST /api/v1/payments/webhook without JWT, verifies raw signature, confirms payment/appointment, and rejects missing secret", async () => {
+    const tokenA = await signToken("USER", patientAId);
+    const apt = seedAppointment({ patientId: patientAId });
+
+    // Create checkout session first
+    const checkoutRes = await fetch(`${baseUrl}/api/v1/payments/checkout`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${tokenA}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ appointmentId: apt.id }),
+    });
+    assert.equal(checkoutRes.status, 201);
+    const checkoutBody = (await checkoutRes.json()) as {
+      data: CheckoutSessionResponse;
+    };
+    const sessionId = checkoutBody.data.payment.stripeCheckoutSessionId;
+
+    const payload = JSON.stringify({
+      id: "evt_payments_webhook_1",
+      type: "checkout.session.completed",
+      data: {
+        object: {
+          id: sessionId,
+          payment_status: "paid",
+          status: "complete",
+          payment_intent: "pi_payments_webhook_1",
+          metadata: { appointmentId: apt.id, patientId: patientAId },
+        },
+      },
+    });
+
+    // Invalid signature -> 400 (never 401)
+    const badSigRes = await fetch(`${baseUrl}/api/v1/payments/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": "invalid_sig",
+      },
+      body: payload,
+    });
+    assert.equal(badSigRes.status, 400);
+
+    // Valid signature without Authorization header -> 200 & confirms appointment
+    const okRes = await fetch(`${baseUrl}/api/v1/payments/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": "valid_sig",
+      },
+      body: payload,
+    });
+    assert.equal(okRes.status, 200);
+    const okBody = (await okRes.json()) as { data: WebhookResult };
+    assert.equal(okBody.data.received, true);
+
+    assert.equal(harness.appointments.get(apt.id)?.status, "CONFIRMED");
+    assert.equal(
+      harness.payments.get(checkoutBody.data.payment.id)?.status,
+      "PAID",
+    );
+
+    // Duplicate delivery -> 200 with duplicate: true
+    const dupRes = await fetch(`${baseUrl}/api/v1/payments/webhook`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "stripe-signature": "valid_sig",
+      },
+      body: payload,
+    });
+    assert.equal(dupRes.status, 200);
+    const dupBody = (await dupRes.json()) as { data: WebhookResult };
+    assert.equal(dupBody.data.duplicate, true);
+
+    // Missing STRIPE_WEBHOOK_SECRET -> 500 STRIPE_WEBHOOK_NOT_CONFIGURED
+    const unconfiguredService = createPaymentService(
+      harness.mockStripe.gateway,
+      "",
+    );
+    await assert.rejects(
+      () =>
+        unconfiguredService.handleStripeWebhook(
+          Buffer.from(payload),
+          "valid_sig",
+        ),
+      (err: unknown) =>
+        err instanceof AppError &&
+        err.statusCode === 500 &&
+        err.code === "STRIPE_WEBHOOK_NOT_CONFIGURED",
     );
   });
 });
