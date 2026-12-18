@@ -23,6 +23,7 @@ export interface OperatorApplicationDocument {
   reviewedBy?: Types.ObjectId | null;
   reviewedAt?: Date | null;
   rejectionReason?: string | null;
+  lastSlotMutationAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -51,6 +52,7 @@ const operatorApplicationSchema = new Schema<OperatorApplicationDocument>(
     reviewedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
     reviewedAt: { type: Date, default: null },
     rejectionReason: { type: String, default: null },
+    lastSlotMutationAt: { type: Date, default: null },
   },
   {
     collection: "operatorApplications",
