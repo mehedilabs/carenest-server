@@ -4,7 +4,7 @@ import {
   createAppointmentBodySchema,
   createAppointmentController,
 } from "../controllers/appointment.controller.js";
-import { requireAuth, requireRole } from "../middlewares/auth.js";
+import { requireAuth, requireRole, requireVerifiedOperator } from "../middlewares/auth.js";
 import validateRequest from "../middlewares/validate-request.js";
 import {
   appointmentService,
@@ -67,6 +67,14 @@ export function createAppointmentRoutes(
   const authMiddleware = options.authMiddleware ?? requireAuth;
   const service = options.service ?? appointmentService;
   const controller = createAppointmentController(service);
+
+  router.get(
+    "/doctor/my",
+    authMiddleware,
+    requireRole("OPERATOR"),
+    requireVerifiedOperator,
+    controller.listDoctorAppointments,
+  );
 
   router.get(
     "/:appointmentId/reports/:fileId",

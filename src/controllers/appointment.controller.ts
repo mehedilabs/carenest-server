@@ -1,8 +1,10 @@
 import type { NextFunction, Request, Response } from "express";
 import { z } from "zod";
+import { APPOINTMENT_STATUSES, type AppointmentStatus } from "../models/appointment.model.js";
 import type {
   AppointmentService,
   CreateMedicalDetailsInput,
+  DoctorAppointmentsQueryOptions,
 } from "../services/appointment.service.js";
 import { sendError, sendSuccess } from "../utils/api-response.js";
 import {
@@ -83,6 +85,21 @@ export const createMedicalDetailsSchema = z
     medicalReports: medicalReportsInputSchema,
   })
   .strict();
+
+export const listDoctorAppointmentsQuerySchema = z.object({
+  page: z.preprocess(
+    (v) => (v === undefined || v === "" ? 1 : Number(v)),
+    z.number().int().min(1).default(1),
+  ),
+  limit: z.preprocess(
+    (v) => (v === undefined || v === "" ? 10 : Number(v)),
+    z.number().int().min(1).max(50).default(10),
+  ),
+  status: z.preprocess(
+    (v) => (typeof v === "string" && v.trim() ? v.trim().toUpperCase() : undefined),
+    z.enum(APPOINTMENT_STATUSES).optional(),
+  ),
+});
 
 export const createAppointmentBodySchema = z
   .object({
@@ -263,6 +280,45 @@ export function createAppointmentController(service: AppointmentService) {
           "Signed medical report URL generated successfully",
           result,
         );
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listDoctorAppointments: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const doctorId = req.user?.id;
+        if (!doctorId) {
+          sendError(res, "Unauthorized: authentication required", 401);
+          return;
+        }
+
+        const parsed = listDoctorAppointmentsQuerySchema.safeParse(req.query);
+        if (!parsed.success) {
+          sendError(
+            res,
+            "Invalid query parameters",
+            400,
+            parsed.error.issues.map((issue) => ({
+              field: issue.path.join(".") || "query",
+              message: issue.message,
+            })),
+          );
+          return;
+        }
+
+        const query: DoctorAppointmentsQueryOptions = {
+          page: parsed.data.page,
+          limit: parsed.data.limit,
+          ...(parsed.data.status ? { status: parsed.data.status as AppointmentStatus } : {}),
+        };
+
+        const result = await service.listDoctorAppointments(doctorId, query);
+        sendSuccess(res, "Doctor appointments retrieved successfully", result);
       } catch (error) {
         next(error);
       }

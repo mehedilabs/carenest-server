@@ -100,6 +100,64 @@ export interface AppointmentDto {
   updatedAt: string;
 }
 
+export interface DoctorMedicalReportFileDto {
+  fileId: string;
+  originalName: string;
+  mimeType: MedicalReportMimeType;
+  sizeBytes: number;
+  uploadedAt: string;
+}
+
+export interface DoctorAppointmentDto {
+  id: string;
+  patientId: string;
+  doctorId: string;
+  slotId: string;
+  patientName: string;
+  patientEmail: string | null;
+  patientImage: string | null;
+  date: string;
+  startTime: string;
+  endTime: string;
+  consultationFee: number;
+  mode: SlotMode;
+  status: AppointmentStatus;
+  expiresAt: string | null;
+  cancelledAt: string | null;
+  medicalDetails: {
+    patientPhone: string | null;
+    reasonForVisit: string;
+    symptomsDescription: string;
+    symptomDuration: string | null;
+    medicalHistory: string | null;
+    currentMedications: string | null;
+    allergies: string | null;
+    medicalReports: {
+      notes: string | null;
+      reportUrl: string | null;
+      files: DoctorMedicalReportFileDto[];
+    } | null;
+  } | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DoctorAppointmentsQueryOptions {
+  page?: number;
+  limit?: number;
+  status?: AppointmentStatus;
+}
+
+export interface PaginatedDoctorAppointmentsResult {
+  appointments: DoctorAppointmentDto[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
 export interface AppointmentService {
   bookAppointment(
     patientId: string,
@@ -107,6 +165,10 @@ export interface AppointmentService {
     medicalDetails: CreateMedicalDetailsInput,
   ): Promise<AppointmentDto>;
   listMyAppointments(patientId: string): Promise<AppointmentDto[]>;
+  listDoctorAppointments(
+    doctorId: string,
+    query?: DoctorAppointmentsQueryOptions,
+  ): Promise<PaginatedDoctorAppointmentsResult>;
   cancelAppointment(
     patientId: string,
     appointmentId: string,
@@ -127,7 +189,7 @@ export interface AppointmentService {
   ): Promise<{
     signedUrl: string;
     expiresInSeconds: number;
-    file: MedicalReportFileDto;
+    file: DoctorMedicalReportFileDto;
   }>;
 }
 
@@ -1111,7 +1173,7 @@ export function createAppointmentService(
   ): Promise<{
     signedUrl: string;
     expiresInSeconds: number;
-    file: MedicalReportFileDto;
+    file: DoctorMedicalReportFileDto;
   }> {
     const requesterObjectId = parseObjectId(requesterId, "user ID");
     const appointmentObjectId = parseObjectId(appointmentId, "appointment ID");
@@ -1168,7 +1230,6 @@ export function createAppointmentService(
       expiresInSeconds: MEDICAL_REPORT_SIGNED_URL_TTL_SECONDS,
       file: {
         fileId: attachedFile.fileId,
-        storagePath: attachedFile.storagePath,
         originalName: attachedFile.originalName,
         mimeType: attachedFile.mimeType,
         sizeBytes: attachedFile.sizeBytes,
@@ -1177,6 +1238,124 @@ export function createAppointmentService(
             ? attachedFile.uploadedAt.toISOString()
             : new Date(attachedFile.uploadedAt).toISOString(),
       },
+    };
+  },
+
+  async listDoctorAppointments(
+    doctorId: string,
+    query: DoctorAppointmentsQueryOptions = {},
+  ): Promise<PaginatedDoctorAppointmentsResult> {
+    const doctorObjectId = parseObjectId(doctorId, "doctor ID");
+    const page = Math.max(1, Math.floor(query.page ?? 1));
+    const limit = Math.min(50, Math.max(1, Math.floor(query.limit ?? 10)));
+
+    const doctor = await UserModel.findOne(
+      { _id: doctorObjectId, role: "OPERATOR", operatorVerified: true },
+      { _id: 1 },
+    ).lean<{ _id: Types.ObjectId } | null>();
+
+    if (!doctor) {
+      throw new AppError(
+        "Forbidden: only verified doctors can access assigned patient records",
+        403,
+        "FORBIDDEN_OPERATOR",
+      );
+    }
+
+    await expireStaleHolds({ doctorId: doctorObjectId });
+
+    const filter: Record<string, unknown> = {
+      doctorId: doctorObjectId,
+    };
+    if (query.status) {
+      filter.status = query.status;
+    }
+
+    const total = await AppointmentModel.countDocuments(filter);
+    const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+    const skip = (page - 1) * limit;
+
+    const appointments = await AppointmentModel.find(filter)
+      .sort({ date: -1, startTime: -1, createdAt: -1 })
+      .skip(skip)
+      .limit(limit)
+      .lean<AppointmentDocument[]>();
+
+    if (appointments.length === 0) {
+      return {
+        appointments: [],
+        pagination: { page, limit, total, totalPages },
+      };
+    }
+
+    const uniquePatientIds = Array.from(
+      new Set(appointments.map((apt) => apt.patientId.toString())),
+    ).map((id) => new Types.ObjectId(id));
+
+    const patients = await UserModel.find(
+      { _id: { $in: uniquePatientIds } },
+      { name: 1, email: 1, image: 1 },
+    ).lean<{ _id: Types.ObjectId; name?: string; email?: string; image?: string | null }[]>();
+
+    const patientMap = new Map(patients.map((p) => [p._id.toString(), p]));
+
+    const mapped: DoctorAppointmentDto[] = appointments.map((apt) => {
+      const patient = patientMap.get(apt.patientId.toString());
+      return {
+        id: apt._id.toString(),
+        patientId: apt.patientId.toString(),
+        doctorId: apt.doctorId.toString(),
+        slotId: apt.slotId.toString(),
+        patientName: patient?.name?.trim() || apt.patientName,
+        patientEmail: patient?.email ?? null,
+        patientImage: patient?.image ?? null,
+        date: apt.date,
+        startTime: apt.startTime,
+        endTime: apt.endTime,
+        consultationFee: apt.consultationFee,
+        mode: apt.mode,
+        status: apt.status,
+        expiresAt: apt.expiresAt ? apt.expiresAt.toISOString() : null,
+        cancelledAt: apt.cancelledAt ? apt.cancelledAt.toISOString() : null,
+        medicalDetails: apt.medicalDetails
+          ? {
+              patientPhone: apt.medicalDetails.patientPhone ?? null,
+              reasonForVisit: apt.medicalDetails.reasonForVisit,
+              symptomsDescription: apt.medicalDetails.symptomsDescription,
+              symptomDuration: apt.medicalDetails.symptomDuration ?? null,
+              medicalHistory: apt.medicalDetails.medicalHistory ?? null,
+              currentMedications:
+                apt.medicalDetails.currentMedications ?? null,
+              allergies: apt.medicalDetails.allergies ?? null,
+              medicalReports: apt.medicalDetails.medicalReports
+                ? {
+                    notes: apt.medicalDetails.medicalReports.notes ?? null,
+                    reportUrl:
+                      apt.medicalDetails.medicalReports.reportUrl ?? null,
+                    files: (
+                      apt.medicalDetails.medicalReports.files ?? []
+                    ).map((file) => ({
+                      fileId: file.fileId,
+                      originalName: file.originalName,
+                      mimeType: file.mimeType,
+                      sizeBytes: file.sizeBytes,
+                      uploadedAt:
+                        file.uploadedAt instanceof Date
+                          ? file.uploadedAt.toISOString()
+                          : new Date(file.uploadedAt).toISOString(),
+                    })),
+                  }
+                : null,
+            }
+          : null,
+        createdAt: apt.createdAt.toISOString(),
+        updatedAt: apt.updatedAt.toISOString(),
+      };
+    });
+
+    return {
+      appointments: mapped,
+      pagination: { page, limit, total, totalPages },
     };
   },
   };

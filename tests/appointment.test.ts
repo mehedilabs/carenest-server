@@ -20,6 +20,8 @@ import {
   type AppointmentDto,
   type AppointmentService,
   type CreateMedicalDetailsInput,
+  type DoctorAppointmentDto,
+  type DoctorAppointmentsQueryOptions,
   type MedicalReportFileDto,
 } from "../src/services/appointment.service.js";
 import { getCurrentDhakaDateTime } from "../src/services/doctor.service.js";
@@ -592,7 +594,83 @@ function createInMemoryAppointmentService() {
       return {
         signedUrl: `https://supabase.example.co/storage/v1/object/sign/medical-reports/${attached.storagePath}?token=short_lived`,
         expiresInSeconds: MEDICAL_REPORT_SIGNED_URL_TTL_SECONDS,
-        file: attached,
+        file: {
+          fileId: attached.fileId,
+          originalName: attached.originalName,
+          mimeType: attached.mimeType,
+          sizeBytes: attached.sizeBytes,
+          uploadedAt: attached.uploadedAt,
+        },
+      };
+    },
+
+    async listDoctorAppointments(
+      requestedDoctorId: string,
+      query: DoctorAppointmentsQueryOptions = {},
+    ) {
+      const page = Math.max(1, Math.floor(query.page ?? 1));
+      const limit = Math.min(50, Math.max(1, Math.floor(query.limit ?? 10)));
+      expireHolds({}, new Date());
+
+      const filtered = appointments
+        .filter((a) => a.doctorId === requestedDoctorId)
+        .filter((a) => (query.status ? a.status === query.status : true))
+        .sort((a, b) =>
+          `${b.date} ${b.startTime}`.localeCompare(`${a.date} ${a.startTime}`),
+        );
+
+      const total = filtered.length;
+      const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
+      const start = (page - 1) * limit;
+      const slice = filtered.slice(start, start + limit);
+
+      const mapped: DoctorAppointmentDto[] = slice.map((apt) => ({
+        id: apt.id,
+        patientId: apt.patientId,
+        doctorId: apt.doctorId,
+        slotId: apt.slotId,
+        patientName: apt.patientName,
+        patientEmail: `${apt.patientId}@carenest.test`,
+        patientImage: null,
+        date: apt.date,
+        startTime: apt.startTime,
+        endTime: apt.endTime,
+        consultationFee: apt.consultationFee,
+        mode: apt.mode,
+        status: apt.status,
+        expiresAt: apt.expiresAt,
+        cancelledAt: apt.cancelledAt,
+        medicalDetails: apt.medicalDetails
+          ? {
+              patientPhone: apt.medicalDetails.patientPhone,
+              reasonForVisit: apt.medicalDetails.reasonForVisit,
+              symptomsDescription: apt.medicalDetails.symptomsDescription,
+              symptomDuration: apt.medicalDetails.symptomDuration,
+              medicalHistory: apt.medicalDetails.medicalHistory,
+              currentMedications: apt.medicalDetails.currentMedications,
+              allergies: apt.medicalDetails.allergies,
+              medicalReports: apt.medicalDetails.medicalReports
+                ? {
+                    notes: apt.medicalDetails.medicalReports.notes,
+                    reportUrl: apt.medicalDetails.medicalReports.reportUrl,
+                    files: apt.medicalDetails.medicalReports.files.map((f) => ({
+                      fileId: f.fileId,
+                      originalName: f.originalName,
+                      mimeType: f.mimeType,
+                      sizeBytes: f.sizeBytes,
+                      uploadedAt: f.uploadedAt,
+                    })),
+                  }
+                : null,
+            }
+          : null,
+        createdAt: apt.createdAt,
+        updatedAt: apt.updatedAt,
+      }));
+
+      return {
+        appointments: mapped,
+        pagination: { page, limit, total, totalPages },
       };
     },
   };
@@ -600,12 +678,16 @@ function createInMemoryAppointmentService() {
   return { service, slots, appointments };
 }
 
-async function signToken(role: "USER" | "OPERATOR" | "ADMIN", id: string) {
+async function signToken(
+  role: "USER" | "OPERATOR" | "ADMIN",
+  id: string,
+  operatorVerified: boolean = role === "OPERATOR",
+) {
   return new SignJWT({
     id,
     email: `${id}@carenest.test`,
     role,
-    operatorVerified: role === "OPERATOR",
+    operatorVerified,
   })
     .setProtectedHeader({ alg: "EdDSA", kid: "appointment-test-key" })
     .setSubject(id)
@@ -1357,5 +1439,122 @@ describe("Patient appointment booking & 5-minute hold endpoints", () => {
     assert.equal(body.success, true);
     assert.equal(body.data.file.mimeType, "image/png");
     assert.equal(body.data.file.originalName, "xray-scan.png");
+  });
+
+  it("enforces verified doctor authorization, patient isolation, pagination, and omits storagePath on GET /api/v1/appointments/doctor/my", async () => {
+    const patientToken = await signToken("USER", patientAId);
+    const adminToken = await signToken("ADMIN", new Types.ObjectId().toString());
+    const unverifiedDoctorToken = await signToken(
+      "OPERATOR",
+      doctorId,
+      false,
+    );
+    const verifiedDoctorToken = await signToken("OPERATOR", doctorId, true);
+    const otherDoctorId = new Types.ObjectId().toString();
+    const otherDoctorToken = await signToken("OPERATOR", otherDoctorId, true);
+
+    // 1. Unauthenticated, USER, ADMIN, and unverified OPERATOR blocked
+    const unauth = await fetch(`${baseUrl}/api/v1/appointments/doctor/my`);
+    assert.equal(unauth.status, 401);
+
+    const userRes = await fetch(`${baseUrl}/api/v1/appointments/doctor/my`, {
+      headers: { Authorization: `Bearer ${patientToken}` },
+    });
+    assert.equal(userRes.status, 403);
+
+    const adminRes = await fetch(`${baseUrl}/api/v1/appointments/doctor/my`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    assert.equal(adminRes.status, 403);
+
+    const unverifiedRes = await fetch(
+      `${baseUrl}/api/v1/appointments/doctor/my`,
+      { headers: { Authorization: `Bearer ${unverifiedDoctorToken}` } },
+    );
+    assert.equal(unverifiedRes.status, 403);
+
+    // 2. Seed an appointment for otherDoctorId so we can verify cross-doctor isolation
+    const otherDocAptId = new Types.ObjectId().toString();
+    store.appointments.push({
+      id: otherDocAptId,
+      patientId: patientBId,
+      doctorId: otherDoctorId,
+      slotId: new Types.ObjectId().toString(),
+      doctorName: "Dr. Other",
+      doctorImage: null,
+      doctorSpecialty: null,
+      doctorDepartment: null,
+      patientName: "Karim Uddin",
+      date: "2027-02-10",
+      startTime: "15:00",
+      endTime: "15:30",
+      consultationFee: 1000,
+      mode: "IN_PERSON",
+      status: "CONFIRMED",
+      slotAvailable: null,
+      expiresAt: null,
+      cancelledAt: null,
+      dismissedAt: null,
+      medicalDetails: {
+        patientPhone: "+8801800000000",
+        reasonForVisit: "Private knee pain",
+        symptomsDescription: "Swelling after stairs",
+        symptomDuration: "1 week",
+        medicalHistory: null,
+        currentMedications: null,
+        allergies: null,
+        medicalReports: null,
+      },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    // 3. Verified doctorId retrieves only their own appointments with pagination & medicalDetails (no storagePath)
+    const docListRes = await fetch(
+      `${baseUrl}/api/v1/appointments/doctor/my?page=1&limit=5`,
+      { headers: { Authorization: `Bearer ${verifiedDoctorToken}` } },
+    );
+    assert.equal(docListRes.status, 200);
+    const docListBody = (await docListRes.json()) as {
+      data: {
+        appointments: DoctorAppointmentDto[];
+        pagination: { page: number; limit: number; total: number; totalPages: number };
+      };
+    };
+    assert.ok(docListBody.data.appointments.length >= 1);
+    assert.equal(
+      docListBody.data.appointments.every((a) => a.doctorId === doctorId),
+      true,
+    );
+    assert.equal(
+      docListBody.data.appointments.some((a) => a.id === otherDocAptId),
+      false,
+    );
+    assert.equal(docListBody.data.pagination.page, 1);
+    assert.equal(docListBody.data.pagination.limit, 5);
+
+    const chestApt = docListBody.data.appointments.find(
+      (a) => a.medicalDetails?.reasonForVisit === "Chest tightness",
+    );
+    assert.ok(chestApt);
+    assert.equal(chestApt.patientEmail, `${patientAId}@carenest.test`);
+    assert.equal(chestApt.medicalDetails?.allergies, "Penicillin");
+    const firstFile = chestApt.medicalDetails?.medicalReports?.files[0] as
+      | (DoctorAppointmentDto["medicalDetails"] extends infer _ ? Record<string, unknown> : never)
+      | undefined;
+    assert.ok(firstFile);
+    assert.equal("storagePath" in firstFile, false);
+
+    // 4. Other doctor only sees otherDocAptId and cannot see doctorId's appointments
+    const otherDocListRes = await fetch(
+      `${baseUrl}/api/v1/appointments/doctor/my`,
+      { headers: { Authorization: `Bearer ${otherDoctorToken}` } },
+    );
+    assert.equal(otherDocListRes.status, 200);
+    const otherDocListBody = (await otherDocListRes.json()) as {
+      data: { appointments: DoctorAppointmentDto[] };
+    };
+    assert.equal(otherDocListBody.data.appointments.length, 1);
+    assert.equal(otherDocListBody.data.appointments[0]?.id, otherDocAptId);
   });
 });
