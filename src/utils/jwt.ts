@@ -16,6 +16,7 @@ const jwtPayloadSchema = z.object({
   name: z.string().min(1).optional(),
   role: z.enum(USER_ROLES),
   operatorVerified: z.boolean(),
+  suspended: z.boolean().optional(),
 });
 
 let cachedRemoteJwks: JwksResolver | null = null;
@@ -62,6 +63,7 @@ export async function verifyBetterAuthJwt(
     email: parsed.data.email,
     role: parsed.data.role,
     operatorVerified: parsed.data.operatorVerified,
+    suspended: parsed.data.suspended ?? false,
     ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
   };
 }

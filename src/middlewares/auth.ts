@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from "express";
+import { UserModel } from "../models/user.model.js";
 import type { AuthenticatedUser, UserRole } from "../types/auth.js";
 import { sendError } from "../utils/api-response.js";
 import { verifyBetterAuthJwt } from "../utils/jwt.js";
@@ -45,7 +46,37 @@ export function createRequireAuth(verifier: TokenVerifier = verifyBetterAuthJwt)
   };
 }
 
-export const requireAuth = createRequireAuth();
+async function verifyActiveAccountJwt(
+  token: string,
+): Promise<AuthenticatedUser> {
+  const user = await verifyBetterAuthJwt(token);
+  const account = await UserModel.findById(user.id, {
+    role: 1,
+    operatorVerified: 1,
+    suspended: 1,
+  }).lean<{
+    role: AuthenticatedUser["role"];
+    operatorVerified: boolean;
+    suspended?: boolean;
+  } | null>();
+
+  if (!account) {
+    throw new Error("Account no longer exists");
+  }
+
+  if (account.suspended) {
+    throw new Error("Account is suspended");
+  }
+
+  return {
+    ...user,
+    role: account.role,
+    operatorVerified: Boolean(account.operatorVerified),
+    suspended: false,
+  };
+}
+
+export const requireAuth = createRequireAuth(verifyActiveAccountJwt);
 
 export function requireRole(...allowedRoles: UserRole[]) {
   return (req: Request, res: Response, next: NextFunction): void => {

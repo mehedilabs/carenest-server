@@ -8,6 +8,7 @@ export interface AuthenticatedUser {
   name?: string;
   role: UserRole;
   operatorVerified: boolean;
+  suspended?: boolean;
 }
 
 declare global {

@@ -9,6 +9,7 @@ export interface UserDocument {
   phone?: string | null;
   role: UserRole;
   operatorVerified: boolean;
+  suspended?: boolean;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -21,6 +22,7 @@ const userSchema = new Schema<UserDocument>(
     phone: { type: String, default: null },
     role: { type: String, enum: USER_ROLES, required: true, default: "USER" },
     operatorVerified: { type: Boolean, required: true, default: false },
+    suspended: { type: Boolean, required: true, default: false },
   },
   {
     collection: "user",
@@ -30,6 +32,7 @@ const userSchema = new Schema<UserDocument>(
 );
 
 userSchema.index({ role: 1, operatorVerified: 1 });
+userSchema.index({ suspended: 1, role: 1 });
 
 export const UserModel =
   (mongoose.models.User as mongoose.Model<UserDocument> | undefined) ??
