@@ -1,5 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { z } from "zod";
+import { APPOINTMENT_STATUSES } from "../models/appointment.model.js";
 import { PAYMENT_STATUSES } from "../models/payment.model.js";
 import {
   ADMIN_ACCOUNT_STATUSES,
@@ -72,6 +73,22 @@ export const listAdminTransactionsQuerySchema = z.object({
   limit: limitQuery,
 });
 
+export const listAdminAppointmentsQuerySchema = z.object({
+  search: optionalQueryString(120),
+  status: z.preprocess(
+    (value) => {
+      if (typeof value !== "string") {
+        return value;
+      }
+      const trimmed = value.trim().toUpperCase();
+      return trimmed.length > 0 ? trimmed : undefined;
+    },
+    z.enum(APPOINTMENT_STATUSES).optional(),
+  ),
+  page: pageQuery,
+  limit: limitQuery,
+});
+
 export const updateAdminUserRoleBodySchema = z
   .object({
     role: z.enum(USER_ROLES),
@@ -104,6 +121,36 @@ export function createAdminDashboardController(
         sendSuccess(res, "Admin overview analytics retrieved successfully", {
           overview,
         });
+      } catch (error) {
+        next(error);
+      }
+    },
+
+    listAppointments: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const parsedQuery = listAdminAppointmentsQuerySchema.safeParse(
+          req.query,
+        );
+
+        if (!parsedQuery.success) {
+          sendError(
+            res,
+            "Invalid appointment query parameters",
+            400,
+            parsedQuery.error.issues.map((issue) => ({
+              field: issue.path.join(".") || "query",
+              message: issue.message,
+            })),
+          );
+          return;
+        }
+
+        const result = await service.listAppointments(parsedQuery.data);
+        sendSuccess(res, "Appointments retrieved successfully", result);
       } catch (error) {
         next(error);
       }

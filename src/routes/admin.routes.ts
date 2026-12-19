@@ -44,6 +44,7 @@ export function createAdminRoutes(options: AdminRoutesOptions = {}) {
     "/users/:userId/suspension",
     dashboardController.setUserSuspension,
   );
+  router.get("/appointments", dashboardController.listAppointments);
   router.get("/transactions", dashboardController.listTransactions);
 
   router.get("/doctor-applications", controller.listApplications);

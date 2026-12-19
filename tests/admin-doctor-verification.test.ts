@@ -14,6 +14,11 @@ import notFound from "../src/middlewares/not-found.js";
 import type { OperatorApplicationStatus } from "../src/models/operator-application.model.js";
 import { createAdminRoutes } from "../src/routes/admin.routes.js";
 import type {
+  AdminAppointmentsQuery,
+  AdminDashboardService,
+  AdminManagedAppointmentDto,
+} from "../src/services/admin-dashboard.service.js";
+import type {
   AdminDoctorVerificationService,
   DoctorApplicationDto,
 } from "../src/services/admin-doctor-verification.service.js";
@@ -26,6 +31,64 @@ const TEST_AUDIENCE = "http://localhost:3000";
 let server: http.Server;
 let baseUrl: string;
 let privateKey: CryptoKey;
+let receivedAppointmentsQuery: AdminAppointmentsQuery | undefined;
+
+function createAppointmentsDashboardService(): AdminDashboardService {
+  const unused = async (): Promise<never> => {
+    throw new Error("Unexpected admin dashboard service call in test");
+  };
+
+  const appointment: AdminManagedAppointmentDto = {
+    id: "6761b1e1f1a2b3c4d5e6a101",
+    patientId: "6761b1e1f1a2b3c4d5e6a201",
+    doctorId: "6761b1e1f1a2b3c4d5e6a301",
+    patientName: "Amina Rahman",
+    doctorName: "Dr. Imran Chowdhury",
+    date: "2026-12-20",
+    startTime: "10:00",
+    endTime: "10:30",
+    mode: "ONLINE",
+    status: "CONFIRMED",
+    attendanceStatus: "NOT_MARKED",
+    consultationFee: 1200,
+    payment: {
+      id: "6761b1e1f1a2b3c4d5e6a401",
+      amount: 1200,
+      currency: "BDT",
+      status: "PAID",
+      refundStatus: "NONE",
+      transactionRef: "CN-TXN-1001",
+      stripePaymentIntentId: "pi_test_1001",
+      stripeCheckoutSessionId: "cs_test_1001",
+      paidAt: "2026-12-16T10:05:00.000Z",
+      refundedAt: null,
+      paymentMethod: "Stripe Checkout",
+    },
+    createdAt: "2026-12-16T10:00:00.000Z",
+    updatedAt: "2026-12-16T10:05:00.000Z",
+  };
+
+  return {
+    getOverview: unused,
+    listUsers: unused,
+    updateUserRole: unused,
+    setDoctorVerification: unused,
+    setUserSuspension: unused,
+    listTransactions: unused,
+    listAppointments: async (query = {}) => {
+      receivedAppointmentsQuery = query;
+      return {
+        appointments: [appointment],
+        pagination: {
+          page: query.page ?? 1,
+          limit: query.limit ?? 20,
+          total: 1,
+          totalPages: 1,
+        },
+      };
+    },
+  } as unknown as AdminDashboardService;
+}
 
 function createSeedApplications(): DoctorApplicationDto[] {
   return [
@@ -182,6 +245,7 @@ before(async () => {
     createAdminRoutes({
       authMiddleware: requireAuth,
       service: createInMemoryVerificationService(),
+      dashboardService: createAppointmentsDashboardService(),
     }),
   );
   app.use(notFound);
@@ -346,5 +410,60 @@ describe("Admin doctor verification endpoints", () => {
       },
     );
     assert.equal(notFoundRes.status, 404);
+  });
+});
+
+describe("Admin appointments endpoint", () => {
+  it("blocks unauthenticated and non-ADMIN requests", async () => {
+    const unauthRes = await fetch(`${baseUrl}/api/v1/admin/appointments`);
+    assert.equal(unauthRes.status, 401);
+
+    const userToken = await signToken("USER", "patient-1");
+    const userRes = await fetch(`${baseUrl}/api/v1/admin/appointments`, {
+      headers: { Authorization: `Bearer ${userToken}` },
+    });
+    assert.equal(userRes.status, 403);
+  });
+
+  it("accepts ADMIN filters and pagination, returns payment details, and rejects invalid status", async () => {
+    const adminToken = await signToken("ADMIN", "6761b1e1f1a2b3c4d5e69999");
+    receivedAppointmentsQuery = undefined;
+
+    const listRes = await fetch(
+      `${baseUrl}/api/v1/admin/appointments?status=CONFIRMED&search=Amina&page=2&limit=5`,
+      {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      },
+    );
+    assert.equal(listRes.status, 200);
+    assert.deepEqual(receivedAppointmentsQuery, {
+      search: "Amina",
+      status: "CONFIRMED",
+      page: 2,
+      limit: 5,
+    });
+
+    const body = (await listRes.json()) as {
+      success: boolean;
+      data: {
+        appointments: AdminManagedAppointmentDto[];
+        pagination: { page: number; limit: number; total: number };
+      };
+    };
+    assert.equal(body.success, true);
+    assert.equal(body.data.appointments.length, 1);
+    assert.equal(body.data.appointments[0]?.patientName, "Amina Rahman");
+    assert.equal(body.data.appointments[0]?.payment?.status, "PAID");
+    assert.equal(body.data.appointments[0]?.payment?.transactionRef, "CN-TXN-1001");
+    assert.equal(body.data.pagination.page, 2);
+    assert.equal(body.data.pagination.limit, 5);
+
+    const badStatusRes = await fetch(
+      `${baseUrl}/api/v1/admin/appointments?status=UNKNOWN`,
+      {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      },
+    );
+    assert.equal(badStatusRes.status, 400);
   });
 });

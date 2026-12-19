@@ -3,6 +3,7 @@ import {
   AppointmentModel,
   type AppointmentDocument,
   type AppointmentStatus,
+  type AttendanceStatus,
 } from "../models/appointment.model.js";
 import { OperatorApplicationModel } from "../models/operator-application.model.js";
 import {
@@ -101,6 +102,38 @@ export interface AdminTransactionDto {
   updatedAt: string;
 }
 
+export interface AdminAppointmentPaymentDto {
+  id: string;
+  amount: number;
+  currency: string;
+  status: PaymentStatus;
+  refundStatus: "NONE" | "PENDING" | "SUCCEEDED" | "FAILED";
+  transactionRef: string | null;
+  stripePaymentIntentId: string | null;
+  stripeCheckoutSessionId: string;
+  paidAt: string | null;
+  refundedAt: string | null;
+  paymentMethod: string;
+}
+
+export interface AdminManagedAppointmentDto {
+  id: string;
+  patientId: string;
+  doctorId: string;
+  patientName: string;
+  doctorName: string;
+  date: string;
+  startTime: string;
+  endTime: string;
+  mode: string;
+  status: AppointmentStatus;
+  attendanceStatus: AttendanceStatus;
+  consultationFee: number;
+  payment: AdminAppointmentPaymentDto | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface AdminUsersQuery {
   search?: string | undefined;
   role?: UserRole | undefined;
@@ -116,6 +149,13 @@ export interface AdminTransactionsQuery {
   limit?: number | undefined;
 }
 
+export interface AdminAppointmentsQuery {
+  search?: string | undefined;
+  status?: AppointmentStatus | undefined;
+  page?: number | undefined;
+  limit?: number | undefined;
+}
+
 export interface PaginatedAdminUsersDto {
   users: AdminUserDto[];
   pagination: AdminPaginationDto;
@@ -126,9 +166,17 @@ export interface PaginatedAdminTransactionsDto {
   pagination: AdminPaginationDto;
 }
 
+export interface PaginatedAdminAppointmentsDto {
+  appointments: AdminManagedAppointmentDto[];
+  pagination: AdminPaginationDto;
+}
+
 export interface AdminDashboardService {
   getOverview(): Promise<AdminOverviewDto>;
   listUsers(query?: AdminUsersQuery): Promise<PaginatedAdminUsersDto>;
+  listAppointments(
+    query?: AdminAppointmentsQuery,
+  ): Promise<PaginatedAdminAppointmentsDto>;
   updateUserRole(
     userId: string,
     role: UserRole,
@@ -242,6 +290,49 @@ function mapTransactionDto(
       toIsoString(payment.createdAt) ?? new Date(0).toISOString(),
     updatedAt:
       toIsoString(payment.updatedAt) ?? new Date(0).toISOString(),
+  };
+}
+
+function mapAppointmentPaymentDto(
+  payment: PaymentDocument,
+): AdminAppointmentPaymentDto {
+  return {
+    id: payment._id.toString(),
+    amount: payment.amount,
+    currency: payment.currency,
+    status: payment.status,
+    refundStatus: payment.refundStatus,
+    transactionRef: payment.transactionRef ?? null,
+    stripePaymentIntentId: payment.stripePaymentIntentId ?? null,
+    stripeCheckoutSessionId: payment.stripeCheckoutSessionId,
+    paidAt: toIsoString(payment.paidAt),
+    refundedAt: toIsoString(payment.refundedAt),
+    paymentMethod: "Stripe Checkout",
+  };
+}
+
+function mapAdminAppointmentDto(
+  appointment: AppointmentDocument,
+  payment: PaymentDocument | undefined,
+): AdminManagedAppointmentDto {
+  return {
+    id: appointment._id.toString(),
+    patientId: appointment.patientId.toString(),
+    doctorId: appointment.doctorId.toString(),
+    patientName: appointment.patientName,
+    doctorName: appointment.doctorName,
+    date: appointment.date,
+    startTime: appointment.startTime,
+    endTime: appointment.endTime,
+    mode: appointment.mode,
+    status: appointment.status,
+    attendanceStatus: appointment.attendanceStatus ?? "NOT_MARKED",
+    consultationFee: appointment.consultationFee,
+    payment: payment ? mapAppointmentPaymentDto(payment) : null,
+    createdAt:
+      toIsoString(appointment.createdAt) ?? new Date(0).toISOString(),
+    updatedAt:
+      toIsoString(appointment.updatedAt) ?? new Date(0).toISOString(),
   };
 }
 
@@ -421,6 +512,79 @@ export const adminDashboardService: AdminDashboardService = {
 
     return {
       users: users.map(mapUserDto),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+      },
+    };
+  },
+
+  async listAppointments(
+    query: AdminAppointmentsQuery = {},
+  ): Promise<PaginatedAdminAppointmentsDto> {
+    const page = Math.max(1, Math.floor(query.page ?? 1));
+    const limit = Math.min(50, Math.max(1, Math.floor(query.limit ?? 20)));
+    const filter: Record<string, unknown> = {};
+
+    if (query.status) {
+      filter.status = query.status;
+    }
+
+    const search = query.search?.trim();
+    if (search) {
+      const regex = new RegExp(escapeRegex(search), "i");
+      filter.$or = [
+        { patientName: regex },
+        { doctorName: regex },
+        { date: regex },
+      ];
+    }
+
+    const [total, appointments] = await Promise.all([
+      AppointmentModel.countDocuments(filter),
+      AppointmentModel.find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .lean<AppointmentDocument[]>(),
+    ]);
+
+    if (appointments.length === 0) {
+      return {
+        appointments: [],
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+        },
+      };
+    }
+
+    const appointmentIds = appointments.map((appointment) => appointment._id);
+    const payments = await PaymentModel.find({
+      appointmentId: { $in: appointmentIds },
+    })
+      .sort({ createdAt: -1 })
+      .lean<PaymentDocument[]>();
+
+    const paymentByAppointment = new Map<string, PaymentDocument>();
+    for (const payment of payments) {
+      const appointmentId = payment.appointmentId.toString();
+      if (!paymentByAppointment.has(appointmentId)) {
+        paymentByAppointment.set(appointmentId, payment);
+      }
+    }
+
+    return {
+      appointments: appointments.map((appointment) =>
+        mapAdminAppointmentDto(
+          appointment,
+          paymentByAppointment.get(appointment._id.toString()),
+        ),
+      ),
       pagination: {
         page,
         limit,
