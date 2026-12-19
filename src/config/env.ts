@@ -37,3 +37,7 @@ export const SUPABASE_SERVICE_ROLE_KEY =
   process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || "";
 export const SUPABASE_MEDICAL_REPORTS_BUCKET =
   process.env.SUPABASE_MEDICAL_REPORTS_BUCKET?.trim() || "medical-reports";
+
+export const GEMINI_API_KEY = process.env.GEMINI_API_KEY?.trim() || "";
+export const GEMINI_MODEL =
+  process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
