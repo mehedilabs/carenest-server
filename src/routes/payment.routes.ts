@@ -43,6 +43,7 @@ export function createPaymentRoutes(options: PaymentRoutesOptions = {}) {
   router.get("/my", controller.listMyPayments);
   router.patch("/:paymentId/dismiss", controller.dismissPayment);
   router.get("/appointment/:appointmentId", controller.getAppointmentPayment);
+  router.get("/result/:appointmentId", controller.getPaymentResult);
 
   return router;
 }

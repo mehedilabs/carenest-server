@@ -27,10 +27,10 @@ export const STRIPE_CURRENCY = (
 ).toLowerCase();
 export const STRIPE_SUCCESS_URL =
   process.env.STRIPE_SUCCESS_URL?.trim() ||
-  `${CLIENT_URL}/dashboard/patient?payment=success`;
+  `${CLIENT_URL}/payment/success`;
 export const STRIPE_CANCEL_URL =
   process.env.STRIPE_CANCEL_URL?.trim() ||
-  `${CLIENT_URL}/dashboard/patient?payment=cancelled`;
+  `${CLIENT_URL}/payment/cancelled`;
 
 export const SUPABASE_URL = process.env.SUPABASE_URL?.trim() || "";
 export const SUPABASE_SERVICE_ROLE_KEY =

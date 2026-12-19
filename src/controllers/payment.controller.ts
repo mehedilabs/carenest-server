@@ -159,6 +159,29 @@ export function createPaymentController(service: PaymentService) {
       }
     },
 
+    getPaymentResult: async (
+      req: Request,
+      res: Response,
+      next: NextFunction,
+    ): Promise<void> => {
+      try {
+        const patientId = req.user?.id;
+        if (!patientId) {
+          sendError(res, "Unauthorized: authentication required", 401);
+          return;
+        }
+
+        const appointmentId = String(req.params.appointmentId ?? "");
+        const result = await service.getPaymentResult(
+          patientId,
+          appointmentId,
+        );
+        sendSuccess(res, "Payment result retrieved successfully", result);
+      } catch (error) {
+        next(error);
+      }
+    },
+
     handleStripeWebhook: async (
       req: Request,
       res: Response,

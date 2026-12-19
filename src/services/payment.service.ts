@@ -84,6 +84,14 @@ export interface CheckoutSessionResponse {
   appointment: AppointmentDto;
 }
 
+export interface PaymentResultDto {
+  appointment: AppointmentDto;
+  payment: PaymentDto | null;
+  patientName: string;
+  retryEligible: boolean;
+  retryReason: string | null;
+}
+
 export interface WebhookResult {
   received: boolean;
   duplicate?: boolean;
@@ -105,6 +113,10 @@ export interface PaymentService {
     patientId: string,
     appointmentId: string,
   ): Promise<PaymentDto>;
+  getPaymentResult(
+    patientId: string,
+    appointmentId: string,
+  ): Promise<PaymentResultDto>;
   handleStripeWebhook(
     rawBody: Buffer,
     signature: string,
@@ -127,7 +139,46 @@ function parseObjectId(id: string, label: string): Types.ObjectId {
   if (!Types.ObjectId.isValid(id)) {
     throw new AppError(`Invalid ${label}`, 400);
   }
+
   return new Types.ObjectId(id);
+}
+
+export function appendQueryParameter(
+  url: string,
+  name: string,
+  value: string,
+): string {
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}${encodeURIComponent(name)}=${encodeURIComponent(value)}`;
+}
+
+export function derivePaymentRetryEligibility(
+  appointment: Pick<
+    AppointmentDocument,
+    "status" | "expiresAt" | "stripeCheckoutSessionId"
+  >,
+  paymentStatus: PaymentStatus | undefined,
+  now = new Date(),
+): { retryEligible: boolean; retryReason: string | null } {
+  const isActiveHold =
+    appointment.status === "PENDING_PAYMENT" &&
+    (!appointment.expiresAt || appointment.expiresAt.getTime() > now.getTime());
+  const retryEligible =
+    isActiveHold &&
+    paymentStatus === "PENDING" &&
+    Boolean(appointment.stripeCheckoutSessionId);
+
+  if (retryEligible) {
+    return { retryEligible: true, retryReason: null };
+  }
+
+  return {
+    retryEligible: false,
+    retryReason:
+      appointment.status === "PENDING_PAYMENT"
+        ? "This checkout is no longer available for retry."
+        : `This appointment is ${appointment.status.toLowerCase()} and cannot be paid again.`,
+  };
 }
 
 export interface PaymentAppointmentEnrichment {
@@ -799,8 +850,16 @@ export function createPaymentService(
         productName: `CareNest Consultation — ${targetAppointment.doctorName}`,
         productDescription: `${targetAppointment.date} ${targetAppointment.startTime}-${targetAppointment.endTime} (${targetAppointment.mode})`,
         ...(patient.email ? { customerEmail: patient.email } : {}),
-        successUrl: `${STRIPE_SUCCESS_URL}&appointmentId=${targetAppointment._id.toString()}`,
-        cancelUrl: `${STRIPE_CANCEL_URL}&appointmentId=${targetAppointment._id.toString()}`,
+        successUrl: appendQueryParameter(
+          STRIPE_SUCCESS_URL,
+          "appointmentId",
+          targetAppointment._id.toString(),
+        ),
+        cancelUrl: appendQueryParameter(
+          STRIPE_CANCEL_URL,
+          "appointmentId",
+          targetAppointment._id.toString(),
+        ),
         metadata: {
           appointmentId: targetAppointment._id.toString(),
           paymentId: paymentObjectId.toString(),
@@ -1148,6 +1207,71 @@ export function createPaymentService(
       }
 
       return mapPaymentDto(payment);
+    },
+
+    async getPaymentResult(
+      patientId: string,
+      appointmentId: string,
+    ): Promise<PaymentResultDto> {
+      const patientObjectId = parseObjectId(patientId, "patient ID");
+      const appointmentObjectId = parseObjectId(
+        appointmentId,
+        "appointment ID",
+      );
+
+      const appointment = await AppointmentModel.findById(
+        appointmentObjectId,
+      ).lean<AppointmentDocument | null>();
+
+      if (!appointment) {
+        throw new AppError("Appointment not found", 404);
+      }
+
+      if (appointment.patientId.toString() !== patientObjectId.toString()) {
+        throw new AppError(
+          "Forbidden: you do not have permission to view this payment",
+          403,
+          "FORBIDDEN_OWNER",
+        );
+      }
+
+      const [payment, doctor, application] = await Promise.all([
+        PaymentModel.findOne({ appointmentId: appointmentObjectId })
+          .sort({ createdAt: -1 })
+          .lean<PaymentDocument | null>(),
+        UserModel.findById(appointment.doctorId, {
+          name: 1,
+          image: 1,
+        }).lean<{ name: string; image?: string | null } | null>(),
+        OperatorApplicationModel.findOne(
+          { userId: appointment.doctorId, status: "APPROVED" },
+          { department: 1, specialtyTitle: 1 },
+        ).lean<{
+          department: string;
+          specialtyTitle: string;
+        } | null>(),
+      ]);
+
+      const paymentDto = payment
+        ? mapPaymentDto(payment, { paymentMethod: "Stripe Checkout" })
+        : null;
+      const retry = derivePaymentRetryEligibility(
+        appointment,
+        paymentDto?.status,
+      );
+
+      return {
+        appointment: mapAppointmentDto(appointment, {
+          ...(doctor?.name ? { doctorName: doctor.name } : {}),
+          doctorImage: doctor?.image ?? null,
+          doctorDepartment: application?.department ?? null,
+          doctorSpecialty: application?.specialtyTitle ?? null,
+        }),
+        payment: paymentDto,
+        patientName: appointment.patientName,
+        retryEligible: retry.retryEligible,
+        retryReason: retry.retryReason,
+      };
     },
 
     async handleStripeWebhook(
