@@ -32,6 +32,28 @@ const rejectedDoctorId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a103");
 const unverifiedApprovedId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a104");
 const wrongRoleUserId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a105");
 const wrongRoleAdminId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a106");
+const suspendedDoctorId = new Types.ObjectId("6761b1e1f1a2b3c4d5e6a109");
+
+function getRatingsFixture() {
+  return {
+    [approvedCardioDhakaId.toString()]: {
+      averageRating: 4.8,
+      reviewCount: 25,
+    },
+    [approvedNeuroDhakaId.toString()]: {
+      averageRating: 4.5,
+      reviewCount: 10,
+    },
+    [approvedCardioSylhetId.toString()]: {
+      averageRating: 4.9,
+      reviewCount: 40,
+    },
+    [suspendedDoctorId.toString()]: {
+      averageRating: 5,
+      reviewCount: 100,
+    },
+  };
+}
 
 function getMixedFixture() {
   const users = [
@@ -101,6 +123,15 @@ function getMixedFixture() {
       image: null,
       role: "ADMIN" as UserRole,
       operatorVerified: true,
+    },
+    {
+      _id: suspendedDoctorId,
+      name: "Dr. Suspended",
+      email: "suspended@carenest.test",
+      image: null,
+      role: "OPERATOR" as UserRole,
+      operatorVerified: true,
+      suspended: true,
     },
   ];
 
@@ -182,6 +213,15 @@ function getMixedFixture() {
       city: "Dhaka",
       consultationFee: 1100,
     },
+    {
+      userId: suspendedDoctorId,
+      status: "APPROVED" as OperatorApplicationStatus,
+      department: "Cardiology",
+      specialtyTitle: "Consultant Cardiologist",
+      clinicAffiliation: "Suspended Clinic",
+      city: "Dhaka",
+      consultationFee: 700,
+    },
   ];
 
   return { applications, users };
@@ -210,7 +250,12 @@ before(async () => {
         }
 
         const { applications, users } = getMixedFixture();
-        return buildPublicDoctors(applications, users, query);
+        return buildPublicDoctors(
+          applications,
+          users,
+          query,
+          getRatingsFixture(),
+        );
       },
 
       async listAvailableSlots(doctorId: string) {
@@ -354,6 +399,7 @@ describe("Public GET /api/v1/doctors endpoint", () => {
     assert.equal(ids.has(unverifiedApprovedId.toString()), false);
     assert.equal(ids.has(wrongRoleUserId.toString()), false);
     assert.equal(ids.has(wrongRoleAdminId.toString()), false);
+    assert.equal(ids.has(suspendedDoctorId.toString()), false);
   });
 
   it("supports searching by doctor name and specialty title", async () => {
@@ -397,6 +443,108 @@ describe("Public GET /api/v1/doctors endpoint", () => {
     assert.equal(combinedBody.data.doctors.length, 1);
     assert.equal(combinedBody.data.doctors[0]?.name, "Dr. Farhana Kabir");
     assert.equal(combinedBody.data.pagination.total, 1);
+  });
+
+  it("supports minimum and maximum fee filters individually and with compound filters", async () => {
+    currentScenario = "mixed";
+
+    const minFeeRes = await fetch(`${baseUrl}/api/v1/doctors?minFee=1100`);
+    assert.equal(minFeeRes.status, 200);
+    const minFeeBody = (await minFeeRes.json()) as DoctorsApiResponse;
+    assert.deepEqual(
+      minFeeBody.data.doctors.map((doctor) => doctor.consultationFee),
+      [1200, 1500],
+    );
+
+    const maxFeeRes = await fetch(`${baseUrl}/api/v1/doctors?maxFee=1100`);
+    assert.equal(maxFeeRes.status, 200);
+    const maxFeeBody = (await maxFeeRes.json()) as DoctorsApiResponse;
+    assert.deepEqual(
+      maxFeeBody.data.doctors.map((doctor) => doctor.consultationFee),
+      [1000],
+    );
+
+    const compoundRes = await fetch(
+      `${baseUrl}/api/v1/doctors?minFee=1000&maxFee=1200&department=cardiology&city=dhaka&search=nusrat`,
+    );
+    assert.equal(compoundRes.status, 200);
+    const compoundBody = (await compoundRes.json()) as DoctorsApiResponse;
+    assert.equal(compoundBody.data.doctors.length, 1);
+    assert.equal(compoundBody.data.doctors[0]?.name, "Dr. Nusrat Jahan");
+    assert.equal(compoundBody.data.doctors[0]?.consultationFee, 1200);
+    assert.deepEqual(compoundBody.data.pagination, {
+      page: 1,
+      limit: 12,
+      total: 1,
+      totalPages: 1,
+    });
+
+    const paginatedRes = await fetch(
+      `${baseUrl}/api/v1/doctors?minFee=1000&maxFee=1500&limit=1&page=2`,
+    );
+    assert.equal(paginatedRes.status, 200);
+    const paginatedBody = (await paginatedRes.json()) as DoctorsApiResponse;
+    assert.equal(paginatedBody.data.doctors.length, 1);
+    assert.deepEqual(paginatedBody.data.pagination, {
+      page: 2,
+      limit: 1,
+      total: 3,
+      totalPages: 3,
+    });
+  });
+
+  it("sorts by consultation fee and patient rating in both directions", async () => {
+    currentScenario = "mixed";
+
+    const feeAscRes = await fetch(
+      `${baseUrl}/api/v1/doctors?sortBy=fee&sortOrder=asc`,
+    );
+    assert.equal(feeAscRes.status, 200);
+    const feeAscBody = (await feeAscRes.json()) as DoctorsApiResponse;
+    assert.deepEqual(
+      feeAscBody.data.doctors.map((doctor) => doctor.consultationFee),
+      [1000, 1200, 1500],
+    );
+
+    const feeDefaultRes = await fetch(`${baseUrl}/api/v1/doctors?sortBy=fee`);
+    assert.equal(feeDefaultRes.status, 200);
+    const feeDefaultBody = (await feeDefaultRes.json()) as DoctorsApiResponse;
+    assert.deepEqual(
+      feeDefaultBody.data.doctors.map((doctor) => doctor.consultationFee),
+      [1000, 1200, 1500],
+    );
+
+    const feeDescRes = await fetch(
+      `${baseUrl}/api/v1/doctors?sortBy=fee&sortOrder=desc`,
+    );
+    assert.equal(feeDescRes.status, 200);
+    const feeDescBody = (await feeDescRes.json()) as DoctorsApiResponse;
+    assert.deepEqual(
+      feeDescBody.data.doctors.map((doctor) => doctor.consultationFee),
+      [1500, 1200, 1000],
+    );
+
+    const ratingDescRes = await fetch(
+      `${baseUrl}/api/v1/doctors?sortBy=rating&sortOrder=desc`,
+    );
+    assert.equal(ratingDescRes.status, 200);
+    const ratingDescBody =
+      (await ratingDescRes.json()) as DoctorsApiResponse;
+    assert.deepEqual(
+      ratingDescBody.data.doctors.map((doctor) => doctor.averageRating),
+      [4.9, 4.8, 4.5],
+    );
+    assert.equal(ratingDescBody.data.doctors[0]?.reviewCount, 40);
+
+    const ratingAscRes = await fetch(
+      `${baseUrl}/api/v1/doctors?sortBy=rating&sortOrder=asc`,
+    );
+    assert.equal(ratingAscRes.status, 200);
+    const ratingAscBody = (await ratingAscRes.json()) as DoctorsApiResponse;
+    assert.deepEqual(
+      ratingAscBody.data.doctors.map((doctor) => doctor.averageRating),
+      [4.5, 4.8, 4.9],
+    );
   });
 
   it("paginates results and handles page boundaries", async () => {
@@ -446,6 +594,13 @@ describe("Public GET /api/v1/doctors endpoint", () => {
       `${baseUrl}/api/v1/doctors?limit=0`,
       `${baseUrl}/api/v1/doctors?limit=51`,
       `${baseUrl}/api/v1/doctors?search=${"a".repeat(101)}`,
+      `${baseUrl}/api/v1/doctors?minFee=-1`,
+      `${baseUrl}/api/v1/doctors?maxFee=-1`,
+      `${baseUrl}/api/v1/doctors?minFee=abc`,
+      `${baseUrl}/api/v1/doctors?maxFee=NaN`,
+      `${baseUrl}/api/v1/doctors?minFee=1500&maxFee=1000`,
+      `${baseUrl}/api/v1/doctors?sortBy=name`,
+      `${baseUrl}/api/v1/doctors?sortOrder=sideways`,
     ];
 
     for (const url of invalidUrls) {
@@ -547,6 +702,15 @@ describe("Public GET /api/v1/doctors endpoint", () => {
       data: { slots: PublicSlotDto[] };
     };
     assert.deepEqual(pendingBody.data.slots, []);
+
+    const suspendedRes = await fetch(
+      `${baseUrl}/api/v1/doctors/${suspendedDoctorId.toString()}/slots`,
+    );
+    assert.equal(suspendedRes.status, 200);
+    const suspendedBody = (await suspendedRes.json()) as {
+      data: { slots: PublicSlotDto[] };
+    };
+    assert.deepEqual(suspendedBody.data.slots, []);
 
     const invalidRes = await fetch(
       `${baseUrl}/api/v1/doctors/not-a-valid-id/slots`,

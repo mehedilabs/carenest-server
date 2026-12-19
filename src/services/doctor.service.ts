@@ -48,6 +48,17 @@ export const DEFAULT_DOCTOR_PAGE = 1;
 export const DEFAULT_DOCTOR_LIMIT = 12;
 export const MAX_DOCTOR_LIMIT = 50;
 
+export const DOCTOR_SORT_BY_VALUES = ["newest", "fee", "rating"] as const;
+export type DoctorSortBy = (typeof DOCTOR_SORT_BY_VALUES)[number];
+
+export const DOCTOR_SORT_ORDER_VALUES = ["asc", "desc"] as const;
+export type DoctorSortOrder = (typeof DOCTOR_SORT_ORDER_VALUES)[number];
+
+export interface DoctorRatingSummary {
+  averageRating: number;
+  reviewCount: number;
+}
+
 export interface PublicDoctorDto {
   id: string;
   name: string;
@@ -66,6 +77,10 @@ export interface DoctorQueryOptions {
   search?: string;
   department?: string;
   city?: string;
+  minFee?: number;
+  maxFee?: number;
+  sortBy?: DoctorSortBy;
+  sortOrder?: DoctorSortOrder;
   page?: number;
   limit?: number;
 }
@@ -116,7 +131,10 @@ export function buildPublicDoctorSlots(
     | "mode"
     | "isBooked"
   >[],
-  doctor: Pick<UserDocument, "_id" | "name" | "role" | "operatorVerified"> | null,
+  doctor: Pick<
+    UserDocument,
+    "_id" | "name" | "role" | "operatorVerified" | "suspended"
+  > | null,
   application: Pick<
     OperatorApplicationDocument,
     "userId" | "status" | "clinicAffiliation"
@@ -127,6 +145,7 @@ export function buildPublicDoctorSlots(
     !doctor ||
     doctor.role !== "OPERATOR" ||
     doctor.operatorVerified !== true ||
+    doctor.suspended === true ||
     !application ||
     application.status !== "APPROVED"
   ) {
@@ -173,6 +192,34 @@ function normalizePagination(query: DoctorQueryOptions = {}) {
   return { page, limit };
 }
 
+function resolveDoctorSort(query: DoctorQueryOptions = {}): {
+  sortBy: DoctorSortBy;
+  sortOrder: DoctorSortOrder;
+} {
+  const sortBy = query.sortBy ?? "newest";
+  const sortOrder =
+    query.sortOrder ?? (sortBy === "fee" ? "asc" : "desc");
+  return { sortBy, sortOrder };
+}
+
+function getRatingSummary(
+  ratings:
+    | ReadonlyMap<string, DoctorRatingSummary>
+    | Readonly<Record<string, DoctorRatingSummary>>
+    | undefined,
+  doctorId: string,
+): DoctorRatingSummary | undefined {
+  if (!ratings) {
+    return undefined;
+  }
+
+  if (ratings instanceof Map) {
+    return ratings.get(doctorId);
+  }
+
+  return (ratings as Readonly<Record<string, DoctorRatingSummary>>)[doctorId];
+}
+
 export function buildPublicDoctors(
   applications: Pick<
     OperatorApplicationDocument,
@@ -186,22 +233,35 @@ export function buildPublicDoctors(
   >[],
   users: Pick<
     UserDocument,
-    "_id" | "name" | "image" | "role" | "operatorVerified"
+    "_id" | "name" | "image" | "role" | "operatorVerified" | "suspended"
   >[],
   query: DoctorQueryOptions = {},
+  ratings?:
+    | ReadonlyMap<string, DoctorRatingSummary>
+    | Readonly<Record<string, DoctorRatingSummary>>,
 ): PaginatedDoctorsResult {
   const { page, limit } = normalizePagination(query);
+  const { sortBy, sortOrder } = resolveDoctorSort(query);
   const search = query.search?.trim().toLowerCase();
   const department = query.department?.trim().toLowerCase();
   const city = query.city?.trim().toLowerCase();
+  const minFee = query.minFee;
+  const maxFee = query.maxFee;
 
   const verifiedOperatorById = new Map<
     string,
-    Pick<UserDocument, "_id" | "name" | "image" | "role" | "operatorVerified">
+    Pick<
+      UserDocument,
+      "_id" | "name" | "image" | "role" | "operatorVerified" | "suspended"
+    >
   >();
 
   for (const user of users) {
-    if (user.role === "OPERATOR" && user.operatorVerified === true) {
+    if (
+      user.role === "OPERATOR" &&
+      user.operatorVerified === true &&
+      user.suspended !== true
+    ) {
       verifiedOperatorById.set(user._id.toString(), user);
     }
   }
@@ -226,6 +286,14 @@ export function buildPublicDoctors(
       continue;
     }
 
+    if (minFee !== undefined && application.consultationFee < minFee) {
+      continue;
+    }
+
+    if (maxFee !== undefined && application.consultationFee > maxFee) {
+      continue;
+    }
+
     if (
       search &&
       !user.name.toLowerCase().includes(search) &&
@@ -234,8 +302,12 @@ export function buildPublicDoctors(
       continue;
     }
 
+    const doctorId = user._id.toString();
+    const rating = getRatingSummary(ratings, doctorId);
+    const reviewCount = rating?.reviewCount ?? 0;
+
     matched.push({
-      id: user._id.toString(),
+      id: doctorId,
       name: user.name,
       image: user.image ?? null,
       department: application.department,
@@ -244,10 +316,41 @@ export function buildPublicDoctors(
       city: application.city,
       consultationFee: application.consultationFee,
       verified: true,
-      averageRating: null,
-      reviewCount: 0,
+      averageRating:
+        rating && reviewCount > 0 ? rating.averageRating : null,
+      reviewCount,
     });
   }
+
+  matched.sort((a, b) => {
+    let difference = 0;
+
+    if (sortBy === "fee") {
+      difference = a.consultationFee - b.consultationFee;
+    } else if (sortBy === "rating") {
+      const aHasReviews = (a.reviewCount ?? 0) > 0 ? 1 : 0;
+      const bHasReviews = (b.reviewCount ?? 0) > 0 ? 1 : 0;
+
+      if (aHasReviews !== bHasReviews) {
+        return bHasReviews - aHasReviews;
+      }
+
+      difference = (a.averageRating ?? 0) - (b.averageRating ?? 0);
+
+      if (difference === 0) {
+        const reviewDifference = (b.reviewCount ?? 0) - (a.reviewCount ?? 0);
+        if (reviewDifference !== 0) {
+          return reviewDifference;
+        }
+      }
+    }
+
+    if (difference !== 0) {
+      return sortOrder === "asc" ? difference : -difference;
+    }
+
+    return a.id.localeCompare(b.id);
+  });
 
   const total = matched.length;
   const totalPages = total === 0 ? 0 : Math.ceil(total / limit);
@@ -292,6 +395,13 @@ export const doctorService: DoctorService = {
       };
     }
 
+    if (query.minFee !== undefined || query.maxFee !== undefined) {
+      applicationMatch.consultationFee = {
+        ...(query.minFee !== undefined ? { $gte: query.minFee } : {}),
+        ...(query.maxFee !== undefined ? { $lte: query.maxFee } : {}),
+      };
+    }
+
     const pipeline: PipelineStage[] = [
       { $match: applicationMatch },
       {
@@ -304,6 +414,7 @@ export const doctorService: DoctorService = {
                 $expr: { $eq: ["$_id", "$$userId"] },
                 role: "OPERATOR",
                 operatorVerified: true,
+                suspended: { $ne: true },
               },
             },
             {
@@ -332,69 +443,106 @@ export const doctorService: DoctorService = {
       });
     }
 
+    const { sortBy, sortOrder } = resolveDoctorSort(query);
+    const sortDirection = sortOrder === "asc" ? 1 : -1;
+    const sortStage: Record<string, 1 | -1> = {};
+
+    if (sortBy === "fee") {
+      sortStage.consultationFee = sortDirection;
+    } else if (sortBy === "newest") {
+      sortStage.updatedAt = sortDirection;
+    }
+
     pipeline.push(
-      { $sort: { updatedAt: -1, _id: -1 } },
       {
-        $facet: {
-          metadata: [{ $count: "total" }],
-          items: [
-            { $skip: (page - 1) * limit },
-            { $limit: limit },
+        $lookup: {
+          from: "appointments",
+          let: { doctorId: "$user._id" },
+          pipeline: [
             {
-              $lookup: {
-                from: "appointments",
-                let: { doctorId: "$user._id" },
-                pipeline: [
-                  {
-                    $match: {
-                      $expr: { $eq: ["$doctorId", "$$doctorId"] },
-                      patientRating: { $gte: 1, $lte: 5 },
-                    },
-                  },
-                  {
-                    $group: {
-                      _id: null,
-                      averageRating: { $avg: "$patientRating" },
-                      reviewCount: { $sum: 1 },
-                    },
-                  },
-                ],
-                as: "ratingSummary",
+              $match: {
+                $expr: { $eq: ["$doctorId", "$$doctorId"] },
+                patientRating: { $gte: 1, $lte: 5 },
               },
             },
             {
-              $addFields: {
-                ratingSummaryDoc: { $arrayElemAt: ["$ratingSummary", 0] },
-              },
-            },
-            {
-              $project: {
-                _id: 0,
-                id: { $toString: "$user._id" },
-                name: "$user.name",
-                image: { $ifNull: ["$user.image", null] },
-                department: 1,
-                specialtyTitle: 1,
-                clinicAffiliation: 1,
-                city: 1,
-                consultationFee: 1,
-                verified: { $literal: true },
-                averageRating: {
-                  $cond: [
-                    { $gt: [{ $ifNull: ["$ratingSummaryDoc.reviewCount", 0] }, 0] },
-                    { $round: ["$ratingSummaryDoc.averageRating", 2] },
-                    null,
-                  ],
-                },
-                reviewCount: {
-                  $ifNull: ["$ratingSummaryDoc.reviewCount", 0],
-                },
+              $group: {
+                _id: null,
+                averageRating: { $avg: "$patientRating" },
+                reviewCount: { $sum: 1 },
               },
             },
           ],
+          as: "ratingSummary",
+        },
+      },
+      {
+        $addFields: {
+          ratingSummaryDoc: { $arrayElemAt: ["$ratingSummary", 0] },
+        },
+      },
+      {
+        $addFields: {
+          averageRating: {
+            $cond: [
+              { $gt: [{ $ifNull: ["$ratingSummaryDoc.reviewCount", 0] }, 0] },
+              { $round: ["$ratingSummaryDoc.averageRating", 2] },
+              null,
+            ],
+          },
+          reviewCount: {
+            $ifNull: ["$ratingSummaryDoc.reviewCount", 0],
+          },
         },
       },
     );
+
+    if (sortBy === "rating") {
+      pipeline.push({
+        $addFields: {
+          hasReviews: {
+            $cond: [{ $gt: ["$reviewCount", 0] }, 1, 0],
+          },
+        },
+      });
+      pipeline.push({
+        $sort: {
+          hasReviews: -1,
+          averageRating: sortDirection,
+          reviewCount: -1,
+          updatedAt: -1,
+          _id: -1,
+        },
+      });
+    } else {
+      pipeline.push({ $sort: { ...sortStage, _id: -1 } });
+    }
+
+    pipeline.push({
+      $facet: {
+        metadata: [{ $count: "total" }],
+        items: [
+          { $skip: (page - 1) * limit },
+          { $limit: limit },
+          {
+            $project: {
+              _id: 0,
+              id: { $toString: "$user._id" },
+              name: "$user.name",
+              image: { $ifNull: ["$user.image", null] },
+              department: 1,
+              specialtyTitle: 1,
+              clinicAffiliation: 1,
+              city: 1,
+              consultationFee: 1,
+              verified: { $literal: true },
+              averageRating: 1,
+              reviewCount: 1,
+            },
+          },
+        ],
+      },
+    });
 
     const [result] = await OperatorApplicationModel.aggregate<{
       metadata: { total: number }[];
@@ -424,8 +572,13 @@ export const doctorService: DoctorService = {
 
     const [doctor, application] = await Promise.all([
       UserModel.findOne(
-        { _id: doctorObjectId, role: "OPERATOR", operatorVerified: true },
-        { name: 1, role: 1, operatorVerified: 1 },
+        {
+          _id: doctorObjectId,
+          role: "OPERATOR",
+          operatorVerified: true,
+          suspended: { $ne: true },
+        },
+        { name: 1, role: 1, operatorVerified: 1, suspended: 1 },
       ).lean<UserDocument | null>(),
       OperatorApplicationModel.findOne(
         { userId: doctorObjectId, status: "APPROVED" },

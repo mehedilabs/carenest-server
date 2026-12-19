@@ -3,6 +3,8 @@ import { z } from "zod";
 import {
   DEFAULT_DOCTOR_LIMIT,
   DEFAULT_DOCTOR_PAGE,
+  DOCTOR_SORT_BY_VALUES,
+  DOCTOR_SORT_ORDER_VALUES,
   MAX_DOCTOR_LIMIT,
   type DoctorQueryOptions,
   type DoctorService,
@@ -54,13 +56,68 @@ const positiveIntQuery = (
           .max(maxValue, `${label} must be at most ${maxValue}`),
   );
 
-export const listDoctorsQuerySchema = z.object({
-  search: optionalTrimmedString(100, "Search query"),
-  department: optionalTrimmedString(100, "Department"),
-  city: optionalTrimmedString(100, "City"),
-  page: positiveIntQuery(DEFAULT_DOCTOR_PAGE, null, "Page"),
-  limit: positiveIntQuery(DEFAULT_DOCTOR_LIMIT, MAX_DOCTOR_LIMIT, "Limit"),
-});
+const optionalNonNegativeNumber = (label: string) =>
+  z.preprocess(
+    (value) => {
+      if (value === undefined) {
+        return undefined;
+      }
+      if (typeof value === "string") {
+        const trimmed = value.trim();
+        if (trimmed.length === 0) {
+          return undefined;
+        }
+        return Number(trimmed);
+      }
+      return value;
+    },
+    z
+      .number({ error: `${label} must be a number` })
+      .finite(`${label} must be a finite number`)
+      .min(0, `${label} must be 0 or greater`)
+      .optional(),
+  );
+
+const optionalSortValue = <T extends readonly [string, ...string[]]>(
+  values: T,
+  label: string,
+) =>
+  z.preprocess(
+    (value) => {
+      if (typeof value === "string") {
+        const trimmed = value.trim().toLowerCase();
+        return trimmed.length === 0 ? undefined : trimmed;
+      }
+      return value;
+    },
+    z.enum(values, { error: `${label} is invalid` }).optional(),
+  );
+
+export const listDoctorsQuerySchema = z
+  .object({
+    search: optionalTrimmedString(100, "Search query"),
+    department: optionalTrimmedString(100, "Department"),
+    city: optionalTrimmedString(100, "City"),
+    minFee: optionalNonNegativeNumber("Minimum fee"),
+    maxFee: optionalNonNegativeNumber("Maximum fee"),
+    sortBy: optionalSortValue(DOCTOR_SORT_BY_VALUES, "Sort field"),
+    sortOrder: optionalSortValue(DOCTOR_SORT_ORDER_VALUES, "Sort order"),
+    page: positiveIntQuery(DEFAULT_DOCTOR_PAGE, null, "Page"),
+    limit: positiveIntQuery(DEFAULT_DOCTOR_LIMIT, MAX_DOCTOR_LIMIT, "Limit"),
+  })
+  .superRefine((data, ctx) => {
+    if (
+      data.minFee !== undefined &&
+      data.maxFee !== undefined &&
+      data.minFee > data.maxFee
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["minFee"],
+        message: "Minimum fee cannot be greater than maximum fee",
+      });
+    }
+  });
 
 export function createDoctorController(service: DoctorService) {
   return {
@@ -96,6 +153,18 @@ export function createDoctorController(service: DoctorService) {
             : {}),
           ...(parsedQuery.data.city !== undefined
             ? { city: parsedQuery.data.city }
+            : {}),
+          ...(parsedQuery.data.minFee !== undefined
+            ? { minFee: parsedQuery.data.minFee }
+            : {}),
+          ...(parsedQuery.data.maxFee !== undefined
+            ? { maxFee: parsedQuery.data.maxFee }
+            : {}),
+          ...(parsedQuery.data.sortBy !== undefined
+            ? { sortBy: parsedQuery.data.sortBy }
+            : {}),
+          ...(parsedQuery.data.sortOrder !== undefined
+            ? { sortOrder: parsedQuery.data.sortOrder }
             : {}),
         };
 
