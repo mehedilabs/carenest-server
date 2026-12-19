@@ -9,6 +9,7 @@ import {
 } from "./clinical-records.routes.js";
 import doctorRoutes from "./doctor.routes.js";
 import paymentRoutes from "./payment.routes.js";
+import profileRoutes from "./profile.routes.js";
 import slotRoutes from "./slot.routes.js";
 import {
   createAdminWebsiteReviewRoutes,
@@ -31,6 +32,7 @@ router.use("/prescriptions", createPrescriptionRoutes());
 router.use("/consultation-notes", createConsultationNoteRoutes());
 router.use("/doctors", doctorRoutes);
 router.use("/payments", paymentRoutes);
+router.use("/profile", profileRoutes);
 router.use("/slots", slotRoutes);
 router.use("/website-reviews", createWebsiteReviewRoutes());
 

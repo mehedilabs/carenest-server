@@ -7,6 +7,7 @@ export interface UserDocument {
   email: string;
   image?: string | null;
   phone?: string | null;
+  bio?: string | null;
   role: UserRole;
   operatorVerified: boolean;
   suspended?: boolean;
@@ -20,6 +21,7 @@ const userSchema = new Schema<UserDocument>(
     email: { type: String, required: true, unique: true },
     image: { type: String, default: null },
     phone: { type: String, default: null },
+    bio: { type: String, default: null },
     role: { type: String, enum: USER_ROLES, required: true, default: "USER" },
     operatorVerified: { type: Boolean, required: true, default: false },
     suspended: { type: Boolean, required: true, default: false },
