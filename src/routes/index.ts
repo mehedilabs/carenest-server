@@ -10,6 +10,10 @@ import {
 import doctorRoutes from "./doctor.routes.js";
 import paymentRoutes from "./payment.routes.js";
 import slotRoutes from "./slot.routes.js";
+import {
+  createAdminWebsiteReviewRoutes,
+  createWebsiteReviewRoutes,
+} from "./website-review.routes.js";
 import { sendSuccess } from "../utils/api-response.js";
 
 const router = Router();
@@ -19,6 +23,7 @@ router.get("/health", (_req, res) => {
   sendSuccess(res, "CareNest API is healthy!");
 });
 
+router.use("/admin/website-reviews", createAdminWebsiteReviewRoutes());
 router.use("/admin", adminRoutes);
 router.use("/analytics", analyticsRoutes);
 router.use("/appointments", appointmentRoutes);
@@ -27,5 +32,6 @@ router.use("/consultation-notes", createConsultationNoteRoutes());
 router.use("/doctors", doctorRoutes);
 router.use("/payments", paymentRoutes);
 router.use("/slots", slotRoutes);
+router.use("/website-reviews", createWebsiteReviewRoutes());
 
 export default router;
