@@ -1,17 +1,33 @@
-
 import mongoose from "mongoose";
 
-const connectDB = async (): Promise<void> => {
-  const databaseUrl = process.env.MONGODB_URI;
-  const dbName = process.env.MONGODB_DB_NAME?.trim() || "carenest";
+let connectionPromise: Promise<typeof mongoose> | null = null;
 
-  if (!databaseUrl) {
-    throw new Error("MONGODB_URI is not defined in environment variables");
+export const connectDB = async () => {
+  if (mongoose.connection.readyState === 1) {
+    return;
   }
 
-  await mongoose.connect(databaseUrl, { dbName });
+  if (!connectionPromise) {
+    const mongoUri = process.env.MONGODB_URI?.trim();
+    const dbName = process.env.MONGODB_DB_NAME?.trim() || "carenest";
 
-  console.log(`MongoDB connected successfully (${dbName})!`);
+    if (!mongoUri) {
+      throw new Error("MONGODB_URI is not configured");
+    }
+
+    connectionPromise = mongoose
+      .connect(mongoUri, {
+        dbName,
+        serverSelectionTimeoutMS: 5000,
+      })
+      .then((connection) => {
+        console.log(`😀 Database connected successfully: ${dbName}`);
+        return connection;
+      })
+      .finally(() => {
+        connectionPromise = null;
+      });
+  }
+
+  await connectionPromise;
 };
-
-export default connectDB;

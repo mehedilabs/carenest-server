@@ -1,4 +1,3 @@
-
 import { CLIENT_URL } from "./config/env.js";
 import express from "express";
 import cors from "cors";
@@ -10,9 +9,11 @@ import webhookRoutes, {
 import notFound from "./middlewares/not-found.js";
 import errorHandler from "./middlewares/error-handler.js";
 import { sendSuccess } from "./utils/api-response.js";
+import { connectDB } from "./config/database.js";
 
 const app = express();
 
+// CORS
 app.use(
   cors({
     origin: CLIENT_URL,
@@ -22,14 +23,28 @@ app.use(
   }),
 );
 
-// Mount Stripe webhooks before express.json() and requireAuth so raw request body is preserved for signature verification
+// Ensure database connection before processing requests
+app.use(async (_req, _res, next) => {
+  try {
+    await connectDB();
+    next();
+  } catch (error) {
+    console.error("😡 Database connection failed:", error);
+    next(error);
+  }
+});
+
+// Mount Stripe webhooks before express.json() and requireAuth
+// so raw request body is preserved for signature verification
 app.use("/api/v1/webhooks", webhookRoutes);
 app.post("/api/v1/payments/webhook", ...createStripeWebhookMiddleware());
 
-// Skip JSON parsing on multipart upload routes so Multer handles multipart/form-data streams
+// Skip JSON parsing on multipart upload routes
 const jsonParser = express.json();
+
 app.use((req, res, next) => {
   const contentType = req.headers["content-type"] ?? "";
+
   if (
     req.path === "/api/v1/appointments/medical-reports" ||
     req.path === "/api/v1/prescriptions/upload" ||
@@ -41,6 +56,7 @@ app.use((req, res, next) => {
     next();
     return;
   }
+
   jsonParser(req, res, next);
 });
 
