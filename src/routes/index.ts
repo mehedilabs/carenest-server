@@ -12,6 +12,7 @@ import aiAssistantRoutes from "./ai-assistant.routes.js";
 import paymentRoutes from "./payment.routes.js";
 import profileRoutes from "./profile.routes.js";
 import slotRoutes from "./slot.routes.js";
+import supportTicketRoutes from "./support-ticket.routes.js";
 import {
   createAdminWebsiteReviewRoutes,
   createWebsiteReviewRoutes,
@@ -36,6 +37,7 @@ router.use("/ai-assistant", aiAssistantRoutes);
 router.use("/payments", paymentRoutes);
 router.use("/profile", profileRoutes);
 router.use("/slots", slotRoutes);
+router.use("/support-tickets", supportTicketRoutes);
 router.use("/website-reviews", createWebsiteReviewRoutes());
 
 export default router;
