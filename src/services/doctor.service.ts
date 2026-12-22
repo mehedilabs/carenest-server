@@ -71,6 +71,7 @@ export interface PublicDoctorDto {
   verified: true;
   averageRating: number | null;
   reviewCount: number;
+  createdAt?: string;
 }
 
 export interface DoctorQueryOptions {
@@ -221,7 +222,7 @@ function getRatingSummary(
 }
 
 export function buildPublicDoctors(
-  applications: Pick<
+  applications: (Pick<
     OperatorApplicationDocument,
     | "userId"
     | "status"
@@ -230,7 +231,7 @@ export function buildPublicDoctors(
     | "clinicAffiliation"
     | "city"
     | "consultationFee"
-  >[],
+  > & { createdAt?: Date | string; updatedAt?: Date | string })[],
   users: Pick<
     UserDocument,
     "_id" | "name" | "image" | "role" | "operatorVerified" | "suspended"
@@ -305,6 +306,12 @@ export function buildPublicDoctors(
     const doctorId = user._id.toString();
     const rating = getRatingSummary(ratings, doctorId);
     const reviewCount = rating?.reviewCount ?? 0;
+    const timestamp = application.createdAt ?? application.updatedAt;
+    const createdAtDate = timestamp ? new Date(timestamp) : null;
+    const createdAt =
+      createdAtDate && !Number.isNaN(createdAtDate.getTime())
+        ? createdAtDate.toISOString()
+        : undefined;
 
     matched.push({
       id: doctorId,
@@ -319,6 +326,7 @@ export function buildPublicDoctors(
       averageRating:
         rating && reviewCount > 0 ? rating.averageRating : null,
       reviewCount,
+      ...(createdAt ? { createdAt } : {}),
     });
   }
 
@@ -337,12 +345,18 @@ export function buildPublicDoctors(
 
       difference = (a.averageRating ?? 0) - (b.averageRating ?? 0);
 
-      if (difference === 0) {
-        const reviewDifference = (b.reviewCount ?? 0) - (a.reviewCount ?? 0);
-        if (reviewDifference !== 0) {
-          return reviewDifference;
-        }
+      if (difference !== 0) {
+        return sortOrder === "asc" ? difference : -difference;
       }
+
+      const aCreatedAt = a.createdAt ? Date.parse(a.createdAt) : 0;
+      const bCreatedAt = b.createdAt ? Date.parse(b.createdAt) : 0;
+
+      if (aCreatedAt !== bCreatedAt) {
+        return bCreatedAt - aCreatedAt;
+      }
+
+      return a.id.localeCompare(b.id);
     }
 
     if (difference !== 0) {
@@ -509,8 +523,7 @@ export const doctorService: DoctorService = {
         $sort: {
           hasReviews: -1,
           averageRating: sortDirection,
-          reviewCount: -1,
-          updatedAt: -1,
+          createdAt: -1,
           _id: -1,
         },
       });
@@ -538,6 +551,9 @@ export const doctorService: DoctorService = {
               verified: { $literal: true },
               averageRating: 1,
               reviewCount: 1,
+              createdAt: {
+                $toString: { $ifNull: ["$createdAt", "$updatedAt"] },
+              },
             },
           },
         ],

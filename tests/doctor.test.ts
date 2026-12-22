@@ -12,6 +12,7 @@ import {
   buildPublicDoctors,
   getCurrentDhakaDateTime,
   type DoctorQueryOptions,
+  type DoctorRatingSummary,
   type PaginationMeta,
   type PublicDoctorDto,
   type PublicSlotDto,
@@ -811,5 +812,109 @@ describe("Public GET /api/v1/doctors endpoint", () => {
     assert.equal(result.length, 2);
     assert.equal(result[0]?.id, todayFutureId.toString());
     assert.equal(result[1]?.id, tomorrowSlotId.toString());
+  });
+});
+
+describe("Public doctor rating sort order", () => {
+  it("orders rated doctors first, then higher ratings, then newest createdAt, with unrated doctors last", () => {
+    const seeds: {
+      id: Types.ObjectId;
+      name: string;
+      createdAt: string;
+      rating?: DoctorRatingSummary;
+    }[] = [
+      {
+        id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6b001"),
+        name: "Dr. Highest Rated",
+        createdAt: "2024-01-01T00:00:00.000Z",
+        rating: { averageRating: 4.8, reviewCount: 1 },
+      },
+      {
+        id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6b002"),
+        name: "Dr. Newer Tie",
+        createdAt: "2026-01-01T00:00:00.000Z",
+        rating: { averageRating: 4.5, reviewCount: 1 },
+      },
+      {
+        id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6b003"),
+        name: "Dr. Older Tie",
+        createdAt: "2025-01-01T00:00:00.000Z",
+        rating: { averageRating: 4.5, reviewCount: 9 },
+      },
+      {
+        id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6b004"),
+        name: "Dr. Newer Unrated",
+        createdAt: "2026-06-01T00:00:00.000Z",
+      },
+      {
+        id: new Types.ObjectId("6761b1e1f1a2b3c4d5e6b005"),
+        name: "Dr. Older Unrated",
+        createdAt: "2025-06-01T00:00:00.000Z",
+      },
+    ];
+
+    const users = seeds.map((seed) => ({
+      _id: seed.id,
+      name: seed.name,
+      image: null,
+      role: "OPERATOR" as UserRole,
+      operatorVerified: true,
+    }));
+    const applications = seeds.map((seed) => ({
+      userId: seed.id,
+      status: "APPROVED" as OperatorApplicationStatus,
+      department: "Cardiology",
+      specialtyTitle: "Cardiologist",
+      clinicAffiliation: "CareNest Clinic",
+      city: "Dhaka",
+      consultationFee: 1000,
+      createdAt: new Date(seed.createdAt),
+    }));
+    const ratings = Object.fromEntries(
+      seeds
+        .filter((seed) => seed.rating)
+        .map((seed) => [seed.id.toString(), seed.rating!]),
+    );
+
+    const descending = buildPublicDoctors(
+      applications,
+      users,
+      {
+        sortBy: "rating",
+        sortOrder: "desc",
+      },
+      ratings,
+    );
+    assert.deepEqual(
+      descending.doctors.map((doctor) => doctor.name),
+      [
+        "Dr. Highest Rated",
+        "Dr. Newer Tie",
+        "Dr. Older Tie",
+        "Dr. Newer Unrated",
+        "Dr. Older Unrated",
+      ],
+    );
+    assert.equal(descending.doctors[0]?.createdAt, seeds[0]?.createdAt);
+
+    const ascending = buildPublicDoctors(
+      applications,
+      users,
+      {
+        sortBy: "rating",
+        sortOrder: "asc",
+      },
+      ratings,
+    );
+    assert.deepEqual(
+      ascending.doctors.map((doctor) => doctor.name),
+      [
+        "Dr. Newer Tie",
+        "Dr. Older Tie",
+        "Dr. Highest Rated",
+        "Dr. Newer Unrated",
+        "Dr. Older Unrated",
+      ],
+    );
   });
 });
