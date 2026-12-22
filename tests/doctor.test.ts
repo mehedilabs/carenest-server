@@ -65,6 +65,7 @@ function getMixedFixture() {
       phone: "+8801711000101",
       passwordHash: "secret-hash",
       image: "https://example.com/nusrat.jpg",
+      bio: "Experienced cardiology specialist focused on patient-centered care.",
       role: "OPERATOR" as UserRole,
       operatorVerified: true,
     },
@@ -401,6 +402,14 @@ describe("Public GET /api/v1/doctors endpoint", () => {
     assert.equal(ids.has(wrongRoleUserId.toString()), false);
     assert.equal(ids.has(wrongRoleAdminId.toString()), false);
     assert.equal(ids.has(suspendedDoctorId.toString()), false);
+
+    const cardioDoctor = body.data.doctors.find(
+      (doctor) => doctor.id === approvedCardioDhakaId.toString(),
+    );
+    assert.equal(
+      cardioDoctor?.bio,
+      "Experienced cardiology specialist focused on patient-centered care.",
+    );
   });
 
   it("supports searching by doctor name and specialty title", async () => {
@@ -661,7 +670,7 @@ describe("Public GET /api/v1/doctors endpoint", () => {
     });
   });
 
-  it("returns sorted unbooked future slots for an approved verified doctor and excludes booked/past slots", async () => {
+  it("returns sorted future slots for an approved verified doctor, including booked status and excluding past slots", async () => {
     currentScenario = "mixed";
     const res = await fetch(
       `${baseUrl}/api/v1/doctors/${approvedCardioDhakaId.toString()}/slots`,
@@ -673,14 +682,16 @@ describe("Public GET /api/v1/doctors endpoint", () => {
       data: { slots: PublicSlotDto[] };
     };
     assert.equal(body.success, true);
-    assert.equal(body.data.slots.length, 2);
+    assert.equal(body.data.slots.length, 3);
 
     // Sorted ascending by date and startTime
     assert.equal(body.data.slots[0]?.id, "6761b1e1f1a2b3c4d5e6d102");
-    assert.equal(body.data.slots[1]?.id, "6761b1e1f1a2b3c4d5e6d101");
+    assert.equal(body.data.slots[1]?.id, "6761b1e1f1a2b3c4d5e6d103");
+    assert.equal(body.data.slots[2]?.id, "6761b1e1f1a2b3c4d5e6d101");
     assert.equal(body.data.slots[0]?.doctorName, "Dr. Nusrat Jahan");
     assert.equal(body.data.slots[0]?.clinicAffiliation, "CareNest Heart Center");
-    assert.equal("isBooked" in (body.data.slots[0] as unknown as Record<string, unknown>), false);
+    assert.equal(body.data.slots[0]?.isBooked, false);
+    assert.equal(body.data.slots[1]?.isBooked, true);
   });
 
   it("returns empty slots for unapproved/unverified doctors or empty results, and 400 for invalid doctorId", async () => {

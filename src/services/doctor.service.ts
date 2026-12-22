@@ -63,6 +63,7 @@ export interface PublicDoctorDto {
   id: string;
   name: string;
   image: string | null;
+  bio: string | null;
   department: string;
   specialtyTitle: string;
   clinicAffiliation: string;
@@ -108,6 +109,7 @@ export interface PublicSlotDto {
   endTime: string;
   consultationFee: number;
   mode: SlotMode;
+  isBooked: boolean;
 }
 
 export interface DoctorService {
@@ -157,7 +159,6 @@ export function buildPublicDoctorSlots(
     .filter(
       (slot) =>
         slot.doctorId.toString() === doctor._id.toString() &&
-        !slot.isBooked &&
         (slot.date > referenceNow.date ||
           (slot.date === referenceNow.date &&
             slot.startMinutes > referenceNow.minutes)),
@@ -177,6 +178,7 @@ export function buildPublicDoctorSlots(
       endTime: slot.endTime,
       consultationFee: slot.consultationFee,
       mode: slot.mode,
+      isBooked: slot.isBooked,
     }));
 }
 
@@ -234,7 +236,7 @@ export function buildPublicDoctors(
   > & { createdAt?: Date | string; updatedAt?: Date | string })[],
   users: Pick<
     UserDocument,
-    "_id" | "name" | "image" | "role" | "operatorVerified" | "suspended"
+    "_id" | "name" | "image" | "bio" | "role" | "operatorVerified" | "suspended"
   >[],
   query: DoctorQueryOptions = {},
   ratings?:
@@ -253,7 +255,7 @@ export function buildPublicDoctors(
     string,
     Pick<
       UserDocument,
-      "_id" | "name" | "image" | "role" | "operatorVerified" | "suspended"
+      "_id" | "name" | "image" | "bio" | "role" | "operatorVerified" | "suspended"
     >
   >();
 
@@ -317,6 +319,7 @@ export function buildPublicDoctors(
       id: doctorId,
       name: user.name,
       image: user.image ?? null,
+      bio: user.bio ?? null,
       department: application.department,
       specialtyTitle: application.specialtyTitle,
       clinicAffiliation: application.clinicAffiliation,
@@ -436,6 +439,7 @@ export const doctorService: DoctorService = {
                 _id: 1,
                 name: 1,
                 image: 1,
+                bio: 1,
               },
             },
           ],
@@ -543,6 +547,7 @@ export const doctorService: DoctorService = {
               id: { $toString: "$user._id" },
               name: "$user.name",
               image: { $ifNull: ["$user.image", null] },
+              bio: { $ifNull: ["$user.bio", null] },
               department: 1,
               specialtyTitle: 1,
               clinicAffiliation: 1,
@@ -612,7 +617,6 @@ export const doctorService: DoctorService = {
     const slots = await SlotModel.find(
       {
         doctorId: doctorObjectId,
-        isBooked: false,
         $or: [
           { date: { $gt: dhakaNow.date } },
           { date: dhakaNow.date, startMinutes: { $gt: dhakaNow.minutes } },
