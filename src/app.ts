@@ -1,3 +1,7 @@
+import dns from 'node:dns';
+dns.setServers(['8.8.8.8', '8.8.4.4']);
+
+
 import { CLIENT_URL } from "./config/env.js";
 import express from "express";
 import cors from "cors";
