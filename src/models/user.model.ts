@@ -11,6 +11,7 @@ export interface UserDocument {
   role: UserRole;
   operatorVerified: boolean;
   suspended?: boolean;
+  isDemoAdmin?: boolean;
   createdAt?: Date;
   updatedAt?: Date;
 }
@@ -25,6 +26,7 @@ const userSchema = new Schema<UserDocument>(
     role: { type: String, enum: USER_ROLES, required: true, default: "USER" },
     operatorVerified: { type: Boolean, required: true, default: false },
     suspended: { type: Boolean, required: true, default: false },
+    isDemoAdmin: { type: Boolean, required: true, default: false },
   },
   {
     collection: "user",

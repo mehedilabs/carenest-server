@@ -13,6 +13,7 @@ import {
   requireRole,
   requireVerifiedOperator,
 } from "../src/middlewares/auth.js";
+import { UserModel } from "../src/models/user.model.js";
 import { sendSuccess } from "../src/utils/api-response.js";
 import { verifyBetterAuthJwt, type JwksResolver } from "../src/utils/jwt.js";
 
@@ -23,6 +24,7 @@ let server: http.Server;
 let baseUrl: string;
 let privateKey: CryptoKey;
 let otherPrivateKey: CryptoKey;
+let mainPublicJwk: Awaited<ReturnType<typeof exportJWK>>;
 
 interface TokenClaims {
   id: string;
@@ -67,6 +69,7 @@ before(async () => {
   publicJwk.kid = "test-key-1";
   publicJwk.alg = "EdDSA";
   publicJwk.use = "sig";
+  mainPublicJwk = publicJwk;
 
   const localJwks = createLocalJWKSet({ keys: [publicJwk] });
   const requireAuth = createRequireAuth((token) =>
@@ -314,5 +317,152 @@ describe("JWT verification and role authorization middleware", () => {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     assert.equal(patientRes.status, 403);
+  });
+});
+
+describe("Read-only Demo Admin enforcement", () => {
+  let demoServer: http.Server;
+  let demoBaseUrl: string;
+
+  const dbUsers = new Map<
+    string,
+    { role: "USER" | "OPERATOR" | "ADMIN"; operatorVerified: boolean; isDemoAdmin: boolean }
+  >([
+    ["demo-admin-1", { role: "ADMIN", operatorVerified: false, isDemoAdmin: true }],
+    ["main-admin-1", { role: "ADMIN", operatorVerified: false, isDemoAdmin: false }],
+    ["patient-1", { role: "USER", operatorVerified: false, isDemoAdmin: false }],
+    ["doctor-1", { role: "OPERATOR", operatorVerified: true, isDemoAdmin: false }],
+  ]);
+
+  before(async () => {
+    const localJwks = createLocalJWKSet({ keys: [mainPublicJwk] });
+
+    const requireDemoAwareAuth = createRequireAuth(async (token) => {
+      const verified = await verifyBetterAuthJwt(token, {
+        jwks: localJwks as unknown as JwksResolver,
+        issuer: TEST_ISSUER,
+        audience: TEST_AUDIENCE,
+      });
+      const dbUser = dbUsers.get(verified.id);
+      return {
+        ...verified,
+        role: dbUser?.role ?? verified.role,
+        operatorVerified: dbUser?.operatorVerified ?? verified.operatorVerified,
+        isDemoAdmin: dbUser?.role === "ADMIN" && Boolean(dbUser.isDemoAdmin),
+      };
+    });
+
+    const app = express();
+    app.use(express.json());
+    app.use("/api/v1", requireDemoAwareAuth);
+    app.get("/api/v1/admin/overview", requireRole("ADMIN"), (_req, res) => {
+      sendSuccess(res, "Admin overview ok");
+    });
+    app.post("/api/v1/admin/action", requireRole("ADMIN"), (_req, res) => {
+      sendSuccess(res, "Admin POST ok");
+    });
+    app.put("/api/v1/admin/action", requireRole("ADMIN"), (_req, res) => {
+      sendSuccess(res, "Admin PUT ok");
+    });
+    app.patch("/api/v1/admin/action", requireRole("ADMIN"), (_req, res) => {
+      sendSuccess(res, "Admin PATCH ok");
+    });
+    app.delete("/api/v1/admin/action", requireRole("ADMIN"), (_req, res) => {
+      sendSuccess(res, "Admin DELETE ok");
+    });
+    app.post("/api/v1/patient/action", requireRole("USER"), (_req, res) => {
+      sendSuccess(res, "Patient POST ok");
+    });
+    app.patch("/api/v1/doctor/action", requireRole("OPERATOR"), (_req, res) => {
+      sendSuccess(res, "Doctor PATCH ok");
+    });
+
+    await new Promise<void>((resolve) => {
+      demoServer = app.listen(0, () => {
+        const addr = demoServer.address();
+        if (addr && typeof addr === "object") {
+          demoBaseUrl = `http://127.0.0.1:${addr.port}`;
+        }
+        resolve();
+      });
+    });
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve, reject) => {
+      demoServer.close((err) => (err ? reject(err) : resolve()));
+    });
+  });
+
+  it("defaults isDemoAdmin to false in UserModel schema", () => {
+    const schemaPath = UserModel.schema.path("isDemoAdmin");
+    assert.ok(schemaPath);
+    assert.equal(schemaPath.options.default, false);
+  });
+
+  it("allows Demo Admin GET requests and blocks POST, PUT, PATCH, DELETE with 403", async () => {
+    const demoToken = await signTestToken({
+      id: "demo-admin-1",
+      email: "demoadmin@gmail.com",
+      name: "Demo Admin",
+      role: "ADMIN",
+      operatorVerified: false,
+    });
+
+    const getRes = await fetch(`${demoBaseUrl}/api/v1/admin/overview`, {
+      headers: { Authorization: `Bearer ${demoToken}` },
+    });
+    assert.equal(getRes.status, 200);
+
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"] as const) {
+      const mutRes = await fetch(`${demoBaseUrl}/api/v1/admin/action`, {
+        method,
+        headers: { Authorization: `Bearer ${demoToken}` },
+      });
+      assert.equal(mutRes.status, 403);
+      const body = (await mutRes.json()) as { success: boolean; message: string };
+      assert.equal(body.success, false);
+      assert.match(body.message, /read-only/i);
+    }
+  });
+
+  it("allows Main Admin, Patient, and Doctor mutations unaffected", async () => {
+    const mainAdminToken = await signTestToken({
+      id: "main-admin-1",
+      email: "admin@carenest.test",
+      role: "ADMIN",
+      operatorVerified: false,
+    });
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"] as const) {
+      const res = await fetch(`${demoBaseUrl}/api/v1/admin/action`, {
+        method,
+        headers: { Authorization: `Bearer ${mainAdminToken}` },
+      });
+      assert.equal(res.status, 200);
+    }
+
+    const patientToken = await signTestToken({
+      id: "patient-1",
+      email: "patient@carenest.test",
+      role: "USER",
+      operatorVerified: false,
+    });
+    const patientRes = await fetch(`${demoBaseUrl}/api/v1/patient/action`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${patientToken}` },
+    });
+    assert.equal(patientRes.status, 200);
+
+    const doctorToken = await signTestToken({
+      id: "doctor-1",
+      email: "doctor@carenest.test",
+      role: "OPERATOR",
+      operatorVerified: true,
+    });
+    const doctorRes = await fetch(`${demoBaseUrl}/api/v1/doctor/action`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${doctorToken}` },
+    });
+    assert.equal(doctorRes.status, 200);
   });
 });

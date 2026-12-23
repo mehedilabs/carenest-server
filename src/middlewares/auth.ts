@@ -24,6 +24,29 @@ function extractBearerToken(authorizationHeader?: string): string | null {
   return token;
 }
 
+const READ_ONLY_SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+export function blockDemoAdminMutations(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): void {
+  if (
+    req.user?.role === "ADMIN" &&
+    req.user.isDemoAdmin === true &&
+    !READ_ONLY_SAFE_METHODS.has(req.method.toUpperCase())
+  ) {
+    sendError(
+      res,
+      "Demo Admin account is read-only and cannot perform modifications.",
+      403,
+    );
+    return;
+  }
+
+  next();
+}
+
 export function createRequireAuth(verifier: TokenVerifier = verifyBetterAuthJwt) {
   return async (
     req: Request,
@@ -39,7 +62,7 @@ export function createRequireAuth(verifier: TokenVerifier = verifyBetterAuthJwt)
 
     try {
       req.user = await verifier(token);
-      next();
+      blockDemoAdminMutations(req, res, next);
     } catch {
       sendError(res, "Unauthorized: invalid or expired token", 401);
     }
@@ -54,10 +77,12 @@ async function verifyActiveAccountJwt(
     role: 1,
     operatorVerified: 1,
     suspended: 1,
+    isDemoAdmin: 1,
   }).lean<{
     role: AuthenticatedUser["role"];
     operatorVerified: boolean;
     suspended?: boolean;
+    isDemoAdmin?: boolean;
   } | null>();
 
   if (!account) {
@@ -73,6 +98,7 @@ async function verifyActiveAccountJwt(
     role: account.role,
     operatorVerified: Boolean(account.operatorVerified),
     suspended: false,
+    isDemoAdmin: account.role === "ADMIN" && Boolean(account.isDemoAdmin),
   };
 }
 
